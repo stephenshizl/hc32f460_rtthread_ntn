@@ -231,7 +231,8 @@ static void ctrl2_handle_local(rt_uint16_t request_id,
     if (action.type == MCU_CMD_ACTION_APPLY_RS232_BAUD)
         ctrl2_apply_baud(request_id, &action);
     else if (action.type == MCU_CMD_ACTION_ENTER_PC_CONFIG ||
-             action.type == MCU_CMD_ACTION_EXIT_PC_CONFIG)
+             action.type == MCU_CMD_ACTION_EXIT_PC_CONFIG ||
+             action.type == MCU_CMD_ACTION_NTN_UPGRADE)
         ctrl2_send_text(CTRL2_TYPE_LOCAL_FINAL, request_id,
                         "\r\n+MCUERROR:5\r\nERROR\r\n");
     else

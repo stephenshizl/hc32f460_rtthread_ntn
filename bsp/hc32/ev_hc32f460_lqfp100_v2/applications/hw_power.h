@@ -29,6 +29,8 @@ int hw_power_init(void);
  * @param on RT_TRUE to power up with proper sequencing, RT_FALSE to power down
  */
 void hw_power_ntn_set(rt_bool_t on);
+/* Select PA10 before releasing PA8, including when NTN is powered off. */
+void hw_ntn_start_mode(rt_bool_t bootrom);
 
 /**
  * @brief Control GNSS/RNSS power rail (PH2) and reset (PC13)

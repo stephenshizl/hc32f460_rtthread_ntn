@@ -1,0 +1,212 @@
+/* Copyright (c) 2026, youyoutech. SPDX-License-Identifier: Apache-2.0 */
+#include "ntn_upgrade_store.h"
+#include "ntn_upgrade_rom.h"
+#include "ntn_upgrade_wire.h"
+#include "ntn_upgrade_hash.h"
+#include "app_flash.h"
+#include "task_wdt.h"
+#include <stddef.h>
+#include <string.h>
+
+#define META_MAGIC    0x314d544eU
+#define META_COMMIT   0x54494d43U
+
+typedef char ntn_stage_record_layout[(sizeof(struct ntn_stage_record) == 256U &&
+    offsetof(struct ntn_stage_record, crc) == 248U &&
+    offsetof(struct ntn_stage_record, commit) == 252U) ? 1 : -1];
+
+static const char *const meta_names[] = {"ntn_meta_a", "ntn_meta_b"};
+static struct ntn_stage_record s_record;
+static rt_bool_t s_loaded;
+static unsigned int s_slot;
+static rt_uint8_t s_compare[NUPG_MAX_PAYLOAD];
+
+static rt_bool_t erased(const void *data, rt_size_t length)
+{
+    const rt_uint8_t *bytes = data;
+    while (length-- != 0U)
+        if (*bytes++ != 0xffU) return RT_FALSE;
+    return RT_TRUE;
+}
+
+static rt_bool_t meta_valid(const struct ntn_stage_record *record)
+{
+    return record->magic == META_MAGIC && record->commit == META_COMMIT &&
+           record->generation != 0U && record->profile <= 1U &&
+           record->state >= NTN_STAGE_RECEIVING && record->state <= NTN_STAGE_COMPLETE &&
+           nupg_crc32((const rt_uint8_t *)record, offsetof(struct ntn_stage_record, crc)) == record->crc;
+}
+
+rt_bool_t ntn_stage_load(void)
+{
+    unsigned int i;
+    rt_bool_t all_blank = RT_TRUE;
+
+    if (s_loaded)
+        return s_record.state != NTN_STAGE_INVALID;
+    if (app_flash_ntn_stage_capacity() == 0U)
+        return RT_FALSE;
+    for (i = 0U; i < 2U; ++i)
+    {
+        struct ntn_stage_record record;
+        const struct fal_partition *part = app_flash_get_partition(meta_names[i]);
+
+        if (!part || fal_partition_read(part, 0, (rt_uint8_t *)&record, sizeof(record)) != sizeof(record))
+        {
+            all_blank = RT_FALSE;
+            continue;
+        }
+        if (!erased(&record, sizeof(record)))
+            all_blank = RT_FALSE;
+        if (meta_valid(&record) && record.generation > s_record.generation)
+        {
+            s_record = record;
+            s_slot = i;
+        }
+    }
+    if (!all_blank && s_record.generation == 0U)
+        s_record.state = NTN_STAGE_INVALID;
+    s_loaded = RT_TRUE;
+    return s_record.state != NTN_STAGE_INVALID;
+}
+
+const struct ntn_stage_record *ntn_stage_current(void)
+{
+    return &s_record;
+}
+
+rt_bool_t ntn_stage_save(enum ntn_stage_state state, rt_uint32_t profile,
+                         rt_uint32_t table_crc, rt_uint32_t nv_crc, rt_uint32_t stamp)
+{
+    struct ntn_stage_record record = {0};
+    struct ntn_stage_record verify;
+    unsigned int slot = s_slot ^ 1U;
+    const struct fal_partition *part = app_flash_get_partition(meta_names[slot]);
+    const rt_size_t body = offsetof(struct ntn_stage_record, commit);
+
+    if (!s_loaded || !part || s_record.state == NTN_STAGE_INVALID || s_record.generation == UINT32_MAX)
+        return RT_FALSE;
+    record.magic = META_MAGIC;
+    record.generation = s_record.generation + 1U;
+    record.state = state;
+    record.profile = profile;
+    record.table_crc = table_crc;
+    record.nv_crc = nv_crc;
+    record.stamp = stamp;
+    record.crc = nupg_crc32((const rt_uint8_t *)&record, offsetof(struct ntn_stage_record, crc));
+    record.commit = META_COMMIT;
+    if (fal_partition_erase(part, 0U, NTN_ROM_SECTOR) != NTN_ROM_SECTOR ||
+        fal_partition_write(part, 0U, (const rt_uint8_t *)&record, body) != body ||
+        fal_partition_read(part, 0U, (rt_uint8_t *)&verify, body) != body ||
+        memcmp(&record, &verify, body) != 0 ||
+        fal_partition_write(part, body, (const rt_uint8_t *)&record.commit, sizeof(record.commit)) != sizeof(record.commit) ||
+        fal_partition_read(part, 0U, (rt_uint8_t *)&verify, sizeof(verify)) != sizeof(verify) ||
+        memcmp(&record, &verify, sizeof(record)) != 0)
+        return RT_FALSE;
+    s_record = record;
+    s_slot = slot;
+    return RT_TRUE;
+}
+
+rt_uint32_t ntn_stage_image_size(rt_uint32_t profile)
+{
+    return NTN_CA034_NV_OFFSET + (profile == 1U ? NTN_CA034_NV_SIZE : 0U);
+}
+
+rt_bool_t ntn_stage_read(rt_uint32_t offset, rt_uint8_t *data, rt_size_t length)
+{
+    const struct fal_partition *part = app_flash_get_partition("ntn_fw_cache");
+    return part && offset <= NTN_NV_BACKUP_OFFSET && length <= NTN_NV_BACKUP_OFFSET - offset &&
+           fal_partition_read(part, offset, data, length) == length;
+}
+
+rt_bool_t ntn_stage_receive(rt_uint32_t offset, const rt_uint8_t *data, rt_size_t length)
+{
+    const struct fal_partition *part = app_flash_get_partition("ntn_fw_cache");
+    rt_size_t done = 0U;
+
+    if (!part || length > sizeof(s_compare) || offset > NTN_NV_BACKUP_OFFSET ||
+        length > NTN_NV_BACKUP_OFFSET - offset)
+        return RT_FALSE;
+    while (done < length)
+    {
+        rt_uint32_t at = offset + done;
+        rt_size_t within = at % NTN_ROM_SECTOR;
+        rt_size_t size = NTN_ROM_SECTOR - within;
+
+        if (size > length - done) size = length - done;
+        if ((within == 0U && fal_partition_erase(part, at, NTN_ROM_SECTOR) != NTN_ROM_SECTOR) ||
+            fal_partition_write(part, at, data + done, size) != size)
+            return RT_FALSE;
+        done += size;
+    }
+    return ntn_stage_read(offset, s_compare, length) && memcmp(s_compare, data, length) == 0;
+}
+
+rt_bool_t ntn_stage_check_image(rt_uint32_t profile)
+{
+    static const rt_uint8_t hashes[2][32] = {
+        {0x83,0xbc,0x87,0x2f,0x82,0xa0,0x64,0xae,0xde,0x61,0x58,0x3a,0x85,0xb9,0x16,0x47,
+         0x54,0x6b,0xa0,0xaf,0xe1,0xb2,0xde,0x49,0x0c,0x43,0x5d,0x84,0xaa,0x3c,0xb6,0xc1},
+        {0x08,0x02,0x28,0xe7,0xcd,0xd4,0xd2,0x61,0x3a,0x50,0x18,0xce,0x47,0x4e,0x5a,0x76,
+         0xf2,0x74,0x7d,0x99,0x3f,0x9f,0x89,0x5b,0xf2,0x82,0xf1,0x24,0x1d,0xfb,0x0a,0xc3}
+    };
+    struct ntn_sha256 hash;
+    rt_uint8_t digest[32];
+    rt_uint32_t size = ntn_stage_image_size(profile);
+    rt_uint32_t offset;
+
+    if (profile > 1U)
+        return RT_FALSE;
+    ntn_sha256_init(&hash);
+    for (offset = 0U; offset < size; )
+    {
+        rt_size_t count = size - offset;
+        if (count > sizeof(s_compare)) count = sizeof(s_compare);
+        if (!ntn_stage_read(offset, s_compare, count)) return RT_FALSE;
+        ntn_sha256_update(&hash, s_compare, count);
+        offset += count;
+        if ((offset & 0x7fffU) == 0U)
+        {
+            task_wdt_heartbeat_by_name("ntnupg");
+            rt_thread_mdelay(1U);
+        }
+    }
+    ntn_sha256_finish(&hash, digest);
+    return memcmp(digest, hashes[profile], sizeof(digest)) == 0;
+}
+
+static const struct fal_partition *backup_part(rt_bool_t table, rt_uint32_t *offset)
+{
+    if (*offset % NTN_ROM_SECTOR != 0U)
+        return RT_NULL;
+    if (table && *offset == 0U)
+        return app_flash_get_partition("ntn_table_backup");
+    if (!table && *offset < NTN_NV_BACKUP_SIZE)
+    {
+        *offset += NTN_NV_BACKUP_OFFSET;
+        return app_flash_get_partition("ntn_fw_cache");
+    }
+    return RT_NULL;
+}
+
+rt_bool_t ntn_stage_backup(rt_bool_t table, rt_uint32_t offset, const rt_uint8_t *data)
+{
+    const struct fal_partition *part = backup_part(table, &offset);
+    rt_size_t i;
+
+    if (!part || fal_partition_erase(part, offset, NTN_ROM_SECTOR) != NTN_ROM_SECTOR ||
+        fal_partition_write(part, offset, data, NTN_ROM_SECTOR) != NTN_ROM_SECTOR)
+        return RT_FALSE;
+    for (i = 0U; i < NTN_ROM_SECTOR; i += sizeof(s_compare))
+        if (fal_partition_read(part, offset + i, s_compare, sizeof(s_compare)) != sizeof(s_compare) ||
+            memcmp(s_compare, data + i, sizeof(s_compare)) != 0)
+            return RT_FALSE;
+    return RT_TRUE;
+}
+
+rt_bool_t ntn_stage_read_backup(rt_bool_t table, rt_uint32_t offset, rt_uint8_t *data)
+{
+    const struct fal_partition *part = backup_part(table, &offset);
+    return part && fal_partition_read(part, offset, data, NTN_ROM_SECTOR) == NTN_ROM_SECTOR;
+}

@@ -25,6 +25,7 @@ enum nupg_type
     NUPG_FINISH_CACHE = 0x07,
     NUPG_ABORT = 0x08,
     NUPG_INSTALL = 0x09,
+    NUPG_PROBE = 0x0a,
     NUPG_ACK = 0x80,
     NUPG_ERROR = 0x81
 };
@@ -43,5 +44,6 @@ size_t nupg_encode(uint8_t *wire, size_t capacity, const struct nupg_frame *fram
 
 /* Decode exactly one complete frame. The payload view borrows the wire buffer. */
 int nupg_decode(struct nupg_frame *frame, const uint8_t *wire, size_t size);
+uint32_t nupg_crc32(const uint8_t *data, size_t size);
 
 #endif /* __NTN_UPGRADE_WIRE_H__ */

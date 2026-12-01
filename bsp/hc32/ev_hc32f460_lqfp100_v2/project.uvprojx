@@ -450,6 +450,26 @@
               <FilePath>applications\ntn_upgrade_wire.c</FilePath>
             </File>
             <File>
+              <FileName>ntn_upgrade.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>applications\ntn_upgrade.c</FilePath>
+            </File>
+            <File>
+              <FileName>ntn_upgrade_hash.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>applications\ntn_upgrade_hash.c</FilePath>
+            </File>
+            <File>
+              <FileName>ntn_upgrade_rom.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>applications\ntn_upgrade_rom.c</FilePath>
+            </File>
+            <File>
+              <FileName>ntn_upgrade_store.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>applications\ntn_upgrade_store.c</FilePath>
+            </File>
+            <File>
               <FileName>raw_uplink.c</FileName>
               <FileType>1</FileType>
               <FilePath>applications\raw_uplink.c</FilePath>

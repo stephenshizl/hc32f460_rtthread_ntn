@@ -19,6 +19,8 @@
 #include <stdio.h>
 #include <math.h>
 #include "task_wdt.h"
+#include "ntn_upgrade.h"
+#include <rthw.h>
 
 #define DBG_TAG "ntn.ms150"
 #define DBG_LVL DBG_INFO
@@ -128,6 +130,11 @@ static volatile rt_tick_t       _pc_command_deadline;
 static ntn_raw_rx_handler_t     _raw_rx_handler;
 static volatile rt_bool_t _identity_query_active;
 static ntn_downlink_handler_t   _downlink_handler;
+static volatile rt_bool_t _upgrade_uart;
+static struct rt_ringbuffer _upgrade_ring;
+static rt_uint8_t _upgrade_buf[1024];
+static struct rt_semaphore _upgrade_rx;
+static rt_bool_t _upgrade_rx_overrun;
 
 static int ntn_hex_value(char ch)
 {
@@ -389,6 +396,8 @@ static void at_line_dispatch(const rt_uint8_t *line, rt_size_t line_len)
     if (mcu_local_cmd_execute(line, line_len, _local_response,
                               sizeof(_local_response), &action))
     {
+        if (action.type == MCU_CMD_ACTION_NTN_UPGRADE)
+            ntn_upgrade_pc_enter();
         pc_rs232_send_str(_local_response);
         mcu_local_cmd_apply_reboot(&action);
         local_action_apply(&action);
@@ -401,7 +410,7 @@ static void at_line_dispatch(const rt_uint8_t *line, rt_size_t line_len)
         pc_rs232_send_str("\r\n+MCUERROR:6\r\nERROR\r\n");
         return;
     }
-    if (ntn_debug_lock_is_held())
+    if (_upgrade_uart || ntn_upgrade_recovery_pending() || ntn_debug_lock_is_held())
     {
         rt_mutex_release(&_mutex_cmd);
         pc_rs232_send_str("\r\n+MCUERROR:6\r\nERROR\r\n");
@@ -562,6 +571,20 @@ static rt_err_t ntn_uart_rx_ind(rt_device_t dev, rt_size_t size)
     return RT_EOK;
 }
 
+static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *data, rt_size_t length)
+{
+    rt_base_t level;
+
+    if (!_upgrade_uart)
+        return RT_FALSE;
+    level = rt_hw_interrupt_disable();
+    if (rt_ringbuffer_put(&_upgrade_ring, data, length) != length)
+        _upgrade_rx_overrun = RT_TRUE;
+    rt_hw_interrupt_enable(level);
+    rt_sem_release(&_upgrade_rx);
+    return RT_TRUE;
+}
+
 static void ntn_rx_thread_entry(void *parameter)
 {
     rt_uint8_t rx_buf[64];
@@ -577,6 +600,8 @@ static void ntn_rx_thread_entry(void *parameter)
             rt_bool_t command_waiting = _cmd_waiting;
             rt_bool_t identity_receiving = _identity_query_active;
             _stats.rx_bytes += read_bytes;
+            if (ntn_upgrade_route_rx(rx_buf, read_bytes))
+                continue;
             ntn_command_receive(rx_buf, read_bytes);
 
             for (rt_size_t i = 0U; i < read_bytes; i++)
@@ -591,7 +616,7 @@ static void ntn_rx_thread_entry(void *parameter)
 
             /* 1. If bridge mode is active, forward bytes to PC RS232 port */
             if (!identity_receiving && _bridge_active && param_get_work_mode() == PARAM_MODE_AT_PASSTHROUGH &&
-                !ntn_debug_lock_is_held())
+                !ntn_upgrade_pc_active() && !ntn_debug_lock_is_held())
             {
                 pc_rs232_send(rx_buf, read_bytes);
                 _stats.bridge_ntn_to_pc += read_bytes;
@@ -1050,7 +1075,7 @@ static void ntn_service_thread_entry(void *parameter)
         param_config_t cfg;
         param_get_snapshot(&cfg);
 
-        if (ntn_debug_lock_is_held())
+        if (_upgrade_uart || ntn_upgrade_recovery_pending() || ntn_debug_lock_is_held())
         {
             rt_thread_mdelay(100U);
             continue;
@@ -1149,12 +1174,6 @@ int ntn_ms150_init(void)
 
     LOG_I("Initializing MS150 NTN Modem on %s (PB4-TX, PB5-RX @ 115200 8N1)...", NTN_UART_NAME);
 
-    /* 1. Ensure NTN base power rails (PB15 NTN_PWR_EN, PB0 PA_PWREN) are enabled */
-    ntn_power_set(RT_TRUE);
-
-    /* 2. Hardware reset pulse (PA8 high pulse 200ms) */
-    ntn_reset(200);
-
     /* 3. Find serial device */
     _ntn_dev = rt_device_find(NTN_UART_NAME);
     if (!_ntn_dev)
@@ -1186,6 +1205,8 @@ int ntn_ms150_init(void)
     rt_sem_init(&_sem_rx, "sntn_rx", 0, RT_IPC_FLAG_PRIO);
     rt_sem_init(&_sem_resp, "sntn_rsp", 0, RT_IPC_FLAG_PRIO);
     rt_sem_init(&_sem_awake, "sntn_wak", 0, RT_IPC_FLAG_PRIO);
+    rt_sem_init(&_upgrade_rx, "upgrx", 0, RT_IPC_FLAG_PRIO);
+    rt_ringbuffer_init(&_upgrade_ring, _upgrade_buf, sizeof(_upgrade_buf));
     rt_mutex_init(&_mutex_cmd, "mntn_cmd", RT_IPC_FLAG_PRIO);
     rt_mutex_init(&_mutex_resp, "mntn_rsp", RT_IPC_FLAG_PRIO);
     rt_mutex_init(&_mutex_tx, "mntn_tx", RT_IPC_FLAG_PRIO);
@@ -1224,6 +1245,8 @@ int ntn_ms150_init(void)
 
     _inited = RT_TRUE;
     _bridge_active = RT_TRUE;
+    if (!ntn_upgrade_recovery_pending())
+        hw_ntn_start_mode(RT_FALSE);
     _service_thread = rt_thread_create("ntn_svc", ntn_service_thread_entry,
                                        RT_NULL, NTN_SERVICE_STACK_SZ,
                                        NTN_SERVICE_THREAD_PRIO, 20U);
@@ -1243,6 +1266,11 @@ void ntn_power_set(rt_bool_t on)
 {
     rt_bool_t was_on;
     if (_inited) rt_mutex_take(&_mutex_cmd, RT_WAITING_FOREVER);
+    if (_upgrade_uart || ntn_upgrade_recovery_pending())
+    {
+        if (_inited) rt_mutex_release(&_mutex_cmd);
+        return;
+    }
     was_on = hw_power_ntn_get();
     hw_power_ntn_set(on);
     if (_inited)
@@ -1265,6 +1293,11 @@ void ntn_power_set(rt_bool_t on)
 void ntn_reset(rt_uint32_t pulse_ms)
 {
     if (_inited) rt_mutex_take(&_mutex_cmd, RT_WAITING_FOREVER);
+    if (_upgrade_uart || ntn_upgrade_recovery_pending())
+    {
+        if (_inited) rt_mutex_release(&_mutex_cmd);
+        return;
+    }
     hw_ntn_wakeup_set(RT_FALSE);
     hw_reset_ntn(pulse_ms);
     if (_inited)
@@ -1376,7 +1409,8 @@ static rt_err_t ntn_exec_cmd_internal(const char *cmd, char *resp_buf,
     if (rt_mutex_take(&_mutex_cmd, rt_tick_from_millisecond(lock_timeout)) != RT_EOK)
         return -RT_EBUSY;
     /* Re-check under the command mutex, closing the auto-service/debug race. */
-    if ((!debug_request && ntn_debug_lock_is_held()) ||
+    if (_upgrade_uart || ntn_upgrade_recovery_pending() ||
+        (!debug_request && ntn_debug_lock_is_held()) ||
         (debug_request && !ntn_debug_lock_is_held()) || _pc_command_active)
     {
         rt_mutex_release(&_mutex_cmd);
@@ -1418,7 +1452,7 @@ rt_err_t ntn_identity_query(const char *cmd,char *response,rt_size_t capacity)
     if (!_inited || !_ntn_dev || !response || capacity<64U ||
         (rt_strcmp(cmd,"AT+CGSN=0") && rt_strcmp(cmd,"AT+CGSN=1"))) return -RT_EINVAL;
     if (rt_mutex_take(&_mutex_cmd,0)!=RT_EOK) return -RT_EBUSY;
-    if (ntn_debug_lock_is_held() || _pc_command_active || _cmd_waiting ||
+    if (_upgrade_uart || ntn_upgrade_recovery_pending() || ntn_debug_lock_is_held() || _pc_command_active || _cmd_waiting ||
         _cmd_recovery_required || _at_line_len || _at_discarding) {
         rt_mutex_release(&_mutex_cmd);return -RT_EBUSY;
     }
@@ -1431,6 +1465,8 @@ rt_err_t ntn_identity_query(const char *cmd,char *response,rt_size_t capacity)
 
 rt_size_t ntn_send_raw(const void *data, rt_size_t len)
 {
+    if (_upgrade_uart || ntn_upgrade_recovery_pending())
+        return 0U;
     return ntn_uart_write(data, len);
 }
 
@@ -1621,7 +1657,8 @@ rt_err_t ntn_send_udp_hex(rt_uint8_t socket_id, const char *hex_payload)
 
 rt_bool_t ntn_service_is_send_ready(void)
 {
-    return (!ntn_debug_lock_is_held() && _service_status.send_ready) ? RT_TRUE : RT_FALSE;
+    return (!_upgrade_uart && !ntn_upgrade_recovery_pending() &&
+            !ntn_debug_lock_is_held() && _service_status.send_ready) ? RT_TRUE : RT_FALSE;
 }
 
 rt_err_t ntn_debug_lock_acquire(void)
@@ -1630,7 +1667,8 @@ rt_err_t ntn_debug_lock_acquire(void)
     /* Refuse (rather than steal) an in-flight PC or automatic AT transaction. */
     if (rt_mutex_take(&_mutex_cmd, 0) != RT_EOK) return -RT_EBUSY;
     now = rt_tick_get();
-    if ((_pc_command_active &&
+    if (_upgrade_uart || ntn_upgrade_recovery_pending() ||
+        (_pc_command_active &&
          (rt_int32_t)(now - _pc_command_deadline) < 0) || _cmd_waiting ||
         _at_line_len != 0U || _at_discarding)
     {
@@ -1669,6 +1707,85 @@ rt_bool_t ntn_debug_lock_is_held(void)
         rt_mutex_release(&_mutex_resp);
     }
     return _debug_locked;
+}
+
+rt_err_t ntn_upgrade_uart_acquire(void)
+{
+    if (!_inited || rt_mutex_take(&_mutex_cmd, 0) != RT_EOK)
+        return -RT_EBUSY;
+    if (_upgrade_uart || ntn_debug_lock_is_held() || _cmd_waiting || _pc_command_active)
+    {
+        rt_mutex_release(&_mutex_cmd);
+        return -RT_EBUSY;
+    }
+    ntn_upgrade_uart_flush();
+    _upgrade_uart = RT_TRUE;
+    rt_mutex_release(&_mutex_cmd);
+    return RT_EOK;
+}
+
+void ntn_upgrade_uart_release(void)
+{
+    rt_mutex_take(&_mutex_cmd, RT_WAITING_FOREVER);
+    _cmd_recovery_required = RT_FALSE;
+    _modem_sleeping = RT_FALSE;
+    _rx_line_len = 0U;
+    _upgrade_uart = RT_FALSE;
+    rt_mutex_release(&_mutex_cmd);
+    ntn_service_request_reconnect();
+}
+
+void ntn_upgrade_uart_flush(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    rt_ringbuffer_reset(&_upgrade_ring);
+    _upgrade_rx_overrun = RT_FALSE;
+    rt_hw_interrupt_enable(level);
+    while (rt_sem_trytake(&_upgrade_rx) == RT_EOK) {}
+}
+
+rt_size_t ntn_upgrade_uart_write(const void *data, rt_size_t len)
+{
+    rt_tick_t start;
+    rt_size_t sent;
+
+    if (!_upgrade_uart)
+        return 0U;
+    sent = ntn_uart_write(data, len);
+    start = rt_tick_get();
+    while (USART_GetStatus(CM_USART3, USART_FLAG_TX_CPLT) == RESET)
+    {
+        if (rt_tick_get() - start >= rt_tick_from_millisecond(100U))
+            return 0U;
+        rt_thread_mdelay(1U);
+    }
+    return sent;
+}
+
+rt_size_t ntn_upgrade_uart_read(void *data, rt_size_t len, rt_uint32_t timeout_ms)
+{
+    rt_size_t done = 0U;
+    rt_tick_t start = rt_tick_get();
+    rt_tick_t limit = rt_tick_from_millisecond(timeout_ms);
+
+    while (done < len)
+    {
+        rt_tick_t elapsed;
+        rt_base_t level = rt_hw_interrupt_disable();
+        if (_upgrade_rx_overrun)
+        {
+            rt_hw_interrupt_enable(level);
+            return 0U;
+        }
+        done += rt_ringbuffer_get(&_upgrade_ring, (rt_uint8_t *)data + done, len - done);
+        rt_hw_interrupt_enable(level);
+        elapsed = rt_tick_get() - start;
+        if (done == len || elapsed >= limit)
+            break;
+        if (rt_sem_take(&_upgrade_rx, limit - elapsed) != RT_EOK)
+            break;
+    }
+    return done;
 }
 
 void ntn_set_raw_rx_handler(ntn_raw_rx_handler_t handler)

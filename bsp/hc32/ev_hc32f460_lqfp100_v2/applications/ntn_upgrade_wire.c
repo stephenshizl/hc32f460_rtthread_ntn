@@ -21,7 +21,7 @@ static void put_be32(uint8_t *data, uint32_t value)
     data[3] = (uint8_t)value;
 }
 
-static uint32_t nupg_crc32(const uint8_t *data, size_t size)
+uint32_t nupg_crc32(const uint8_t *data, size_t size)
 {
     uint32_t crc = 0xFFFFFFFFU;
 

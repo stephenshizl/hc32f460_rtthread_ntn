@@ -29,7 +29,8 @@ NTN_FUNCTIONS = [
     "at_line_timeout_process", "ntn_exec_cmd_locked", "ntn_command_recover_locked",
     "ntn_exec_cmd_internal", "ntn_exec_cmd", "ntn_debug_exec_cmd", "ntn_at",
 ]
-POWER_FUNCTIONS = ["hw_power_ntn_set", "hw_ntn_wakeup_set", "hw_ntn_wakeup_pulse", "power_wakeup_ntn"]
+POWER_FUNCTIONS = ["ntn_power_on", "hw_reset_ntn", "hw_ntn_start_mode", "hw_power_ntn_set",
+                   "hw_ntn_wakeup_set", "hw_ntn_wakeup_pulse", "power_wakeup_ntn"]
 
 STUBS = r'''
 #include <assert.h>
@@ -48,6 +49,13 @@ typedef uint32_t rt_uint32_t;
 typedef int32_t rt_int32_t;
 typedef uint32_t rt_tick_t;
 static int _identity_query_active;
+static rt_bool_t _upgrade_uart, upgrade_busy, recovery_pending;
+static rt_bool_t ntn_upgrade_running(void) { return upgrade_busy; }
+static rt_bool_t ntn_upgrade_recovery_pending(void) { return recovery_pending; }
+static rt_bool_t ntn_upgrade_pc_active(void) { return 0; }
+static void ntn_upgrade_pc_enter(void) {}
+static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *bytes, rt_size_t length)
+{ (void)bytes; (void)length; return _upgrade_uart; }
 #define RT_TRUE 1
 #define RT_FALSE 0
 #define RT_NULL NULL
@@ -96,7 +104,7 @@ static rt_size_t _cur_resp_sz, _cur_resp_idx, _result_line_len, _at_line_len;
 static rt_tick_t _at_line_start_tick, _at_last_byte_tick, now, late_at;
 static rt_err_t _cmd_status;
 static int isr, reply, sent_commands, late_pending, pc_writes, reset_writes;
-static int pins[5], writes[16], write_count;
+static int pins[5], writes[16], write_count, boot_at_reset;
 static unsigned write_times[16];
 static int wake_response, reject_cmd_lock, rx_test;
 static char uart_tx[2048], pc_rx[2048], last_pc_error[128], _local_response[2048];
@@ -199,7 +207,7 @@ static void task_wdt_heartbeat_by_name(const char *name) { (void)name; }
 static void rt_pin_mode(int pin, int mode) { (void)pin; (void)mode; assert(!isr); }
 static void rt_pin_write(int pin, int level) {
     pins[pin] = level;
-    if (pin == NTN_RST_PIN) reset_writes++;
+    if (pin == NTN_RST_PIN) { reset_writes++; boot_at_reset = pins[NTN_BOOT_PIN]; }
     if (pin == NTN_WAKEUP_PIN) {
         assert(write_count < 16);
         writes[write_count] = level; write_times[write_count++] = now;
@@ -217,6 +225,7 @@ static void reset_state(void) {
     write_count = reset_writes = 0;
     cpu_resets = rtt_reset = 0;
     wake_response = reject_cmd_lock = rx_test = 0;
+    _upgrade_uart = upgrade_busy = recovery_pending = 0;
     uart_tx_len = pc_rx_len = rx_pos = 0;
     uart_tx[0] = pc_rx[0] = last_pc_error[0] = 0;
 }
@@ -371,6 +380,8 @@ int main(void) {
     assert(write_count == 3 && writes[0] == 0 && writes[1] == 1 && writes[2] == 0);
     reset_state(); _ntn_power_state = 1;
     hw_power_ntn_set(1); assert(reset_writes == 0 && pins[NTN_WAKEUP_PIN] == 0);
+    hw_ntn_start_mode(1); assert(reset_writes == 2 && boot_at_reset == PIN_HIGH);
+    hw_ntn_start_mode(0); assert(reset_writes == 4 && boot_at_reset == PIN_LOW);
     reset_state(); { char *args[] = {"power_wakeup_ntn", "pulse_low", "-1"};
         assert(power_wakeup_ntn(3, args) == -RT_EINVAL && write_count == 0); }
     puts("NTN control regressions passed");
@@ -392,7 +403,7 @@ def main():
     header = (BSP / "applications/mcu_local_cmd.h").read_text(encoding="utf-8")
     action_types = header[header.index("typedef enum"):header.index("/*\n * Execute")]
     code = "#include <stdint.h>\ntypedef uint32_t rt_uint32_t;\n" + action_types + STUBS
-    code += function(local, "handle_reboot") + function(local, "mcu_local_cmd_apply_reboot")
+    code += function(local, "cmd_error") + function(local, "handle_reboot") + function(local, "mcu_local_cmd_apply_reboot")
     code += function(router, "maint_local_command")
     code += "\n".join(function(ble, n) for n in (
         "ctrl2_trim_line", "ctrl2_is_printable", "ctrl2_handle_local"))

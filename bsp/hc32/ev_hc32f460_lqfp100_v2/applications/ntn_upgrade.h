@@ -1,0 +1,14 @@
+/* Copyright (c) 2026, youyoutech. SPDX-License-Identifier: Apache-2.0 */
+#ifndef __NTN_UPGRADE_H__
+#define __NTN_UPGRADE_H__
+
+#include <rtthread.h>
+
+rt_bool_t ntn_upgrade_available(void);
+rt_bool_t ntn_upgrade_recovery_pending(void);
+rt_bool_t ntn_upgrade_running(void);
+rt_bool_t ntn_upgrade_pc_active(void);
+rt_bool_t ntn_upgrade_pc_input(const rt_uint8_t *data, rt_size_t len);
+void ntn_upgrade_pc_enter(void);
+
+#endif

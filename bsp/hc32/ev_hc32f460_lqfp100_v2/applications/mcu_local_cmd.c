@@ -8,6 +8,7 @@
 #include "pc_rs232.h"
 #include "raw_uplink.h"
 #include "ntn_ms150.h"
+#include "ntn_upgrade.h"
 #include "store_forward.h"
 #include "gnss_um220.h"
 #include "loc2_report.h"
@@ -1106,6 +1107,11 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
     }
     if (rt_strcmp(cmd, "AT+MCUOTA=BOOT") == 0)
     {
+        if (ntn_upgrade_running() || ntn_upgrade_recovery_pending() || ntn_upgrade_pc_active())
+        {
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
         if (!app_flash_get_partition("download") || !app_flash_get_partition("ota_scratch"))
         {
             cmd_error(out, out_size, 8);
@@ -1122,6 +1128,11 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
     }
 #endif
     if (rt_strcmp(cmd, "AT+MCUREBOOT") != 0) return RT_FALSE;
+    if (ntn_upgrade_running())
+    {
+        cmd_error(out, out_size, 6);
+        return RT_TRUE;
+    }
     action->type = MCU_CMD_ACTION_REBOOT;
     rt_snprintf(out, out_size,
                 "\r\n+MCUREBOOT:{\"state\":\"REBOOTING\",\"delay_ms\":500}\r\nOK\r\n");
@@ -1210,9 +1221,22 @@ rt_bool_t mcu_local_cmd_execute(const rt_uint8_t *line, rt_size_t line_len,
         const rt_size_t capacity = app_flash_ntn_stage_capacity();
 
         rt_snprintf(response, response_size,
-                    "\r\n+MCUNTNUPG:{\"target\":\"ST1000\",\"supported\":false,"
-                    "\"storage_ready\":%s,\"cache_bytes\":%u}\r\nOK\r\n",
-                    capacity > 0U ? "true" : "false", (unsigned int)capacity);
+                    "\r\n+MCUNTNUPG:{\"target\":\"ST1000\",\"supported\":%s,\"wire\":1,"
+                    "\"storage_ready\":%s,\"cache_bytes\":%u,\"recovery\":%s}\r\nOK\r\n",
+                    ntn_upgrade_available() ? "true" : "false",
+                    capacity > 0U ? "true" : "false", (unsigned int)capacity,
+                    ntn_upgrade_recovery_pending() ? "true" : "false");
+        return RT_TRUE;
+    }
+    if (rt_strcmp(cmd, "AT+MCUNTNUPG=ENTER") == 0)
+    {
+        if (ntn_upgrade_available())
+        {
+            action->type = MCU_CMD_ACTION_NTN_UPGRADE;
+            rt_snprintf(response, response_size, "\r\n+MCUNTNUPG:READY,1\r\nOK\r\n");
+        }
+        else
+            cmd_error(response, response_size, 8);
         return RT_TRUE;
     }
     return RT_FALSE;

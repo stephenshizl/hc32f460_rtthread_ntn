@@ -19,6 +19,7 @@ static rt_bool_t _ntn_power_state  = RT_FALSE;
 static rt_bool_t _rnss_power_state = RT_FALSE;
 static rt_bool_t _bt_power_state   = RT_FALSE;
 static rt_bool_t _pwr_inited       = RT_FALSE;
+static void ntn_power_on(rt_bool_t bootrom);
 
 /**
  * @brief Initialize all hardware power control, reset, and status GPIOs
@@ -82,8 +83,7 @@ int hw_power_init(void)
     _pwr_inited = RT_TRUE;
     LOG_I("Hardware GPIO initialization completed.");
 
-    /* Default boot behavior: Power on NTN, GNSS, and BT modules sequentially */
-    hw_power_ntn_set(RT_TRUE);
+    /* NTN is released by its driver after checking recovery metadata in NOR. */
     hw_power_rnss_set(RT_TRUE);
     hw_power_bt_set(RT_TRUE);
 
@@ -95,39 +95,34 @@ INIT_PREV_EXPORT(hw_power_init);
 /**
  * @brief Control NTN modem power rail (PB15) & PA power rail (PB0) with sequence
  */
+static void ntn_power_on(rt_bool_t bootrom)
+{
+    rt_pin_write(NTN_BOOT_PIN, bootrom ? PIN_HIGH : PIN_LOW);
+    rt_pin_write(NTN_WAKEUP_PIN, PIN_LOW);
+    if (!_ntn_power_state)
+    {
+        rt_pin_write(NTN_RST_PIN, PIN_HIGH);
+        rt_pin_write(NTN_PWR_EN_PIN, PIN_HIGH);
+        rt_pin_write(PA_PWREN_PIN, PIN_HIGH);
+        rt_thread_mdelay(100);
+        rt_pin_write(NTN_RST_PIN, PIN_LOW);
+        _ntn_power_state = RT_TRUE;
+    }
+}
+
+void hw_ntn_start_mode(rt_bool_t bootrom)
+{
+    rt_bool_t powered = _ntn_power_state;
+
+    ntn_power_on(bootrom);
+    if (powered)
+        hw_reset_ntn(200U);
+}
+
 void hw_power_ntn_set(rt_bool_t on)
 {
     if (on)
-    {
-        if (_ntn_power_state)
-        {
-            rt_pin_write(NTN_BOOT_PIN, PIN_LOW);
-            rt_pin_write(NTN_WAKEUP_PIN, PIN_LOW);
-            LOG_I("[NTN] Already powered ON; keeping modem awake without reset.");
-            return;
-        }
-        LOG_I("[NTN] Powering ON modem and RF PA...");
-
-        /* 1. Ensure normal run mode and wakeup low (Active Low keeps MS150 awake) */
-        rt_pin_write(NTN_BOOT_PIN, PIN_LOW);
-        rt_pin_write(NTN_WAKEUP_PIN, PIN_LOW);
-
-        /* 2. Hold reset asserted while power is ramping up */
-        rt_pin_write(NTN_RST_PIN, PIN_HIGH);
-
-        /* 3. Enable core power PMOS and PA DCDC */
-        rt_pin_write(NTN_PWR_EN_PIN, PIN_HIGH);
-        rt_pin_write(PA_PWREN_PIN, PIN_HIGH);
-
-        /* 4. Wait 100ms for power rails (3.3V and 4.16V) to stabilize */
-        rt_thread_mdelay(100);
-
-        /* 5. Release reset: set PA8 LOW so ST1000 RESETN pulls high */
-        rt_pin_write(NTN_RST_PIN, PIN_LOW);
-        _ntn_power_state = RT_TRUE;
-
-        LOG_I("[NTN] Power ON sequence completed, modem is booting.");
-    }
+        ntn_power_on(RT_FALSE);
     else
     {
         LOG_I("[NTN] Powering OFF modem and RF PA...");

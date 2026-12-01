@@ -12,7 +12,8 @@ typedef enum
     MCU_CMD_ACTION_ENTER_PC_CONFIG,
     MCU_CMD_ACTION_EXIT_PC_CONFIG,
     MCU_CMD_ACTION_REBOOT,
-    MCU_CMD_ACTION_OTA_BOOT
+    MCU_CMD_ACTION_OTA_BOOT,
+    MCU_CMD_ACTION_NTN_UPGRADE
 } mcu_cmd_action_type_t;
 
 typedef struct

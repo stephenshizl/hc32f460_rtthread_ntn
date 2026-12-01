@@ -9,6 +9,7 @@
 #include "app_telemetry.h"
 #include "param_manager.h"
 #include "ntn_ms150.h"
+#include "ntn_upgrade.h"
 #include "pc_rs232.h"
 #include "raw_uplink.h"
 #include "mcu_local_cmd.h"
@@ -57,6 +58,8 @@ static void maint_local_command(void *user, const uint8_t *data, size_t len)
         pc_rs232_send_str("\r\n+MCUERROR:18\r\nERROR\r\n");
         return;
     }
+    if (action.type == MCU_CMD_ACTION_NTN_UPGRADE)
+        ntn_upgrade_pc_enter();
     pc_rs232_send_str(response);
     mcu_local_cmd_apply_reboot(&action);
     if (action.type != MCU_CMD_ACTION_APPLY_RS232_BAUD) return;
@@ -92,6 +95,8 @@ static void terminal_rs232_rx(const rt_uint8_t *data, rt_size_t len)
     {
         return;
     }
+    if (ntn_upgrade_pc_input(data, len))
+        return;
     mode = param_get_work_mode();
     if (mode == PARAM_MODE_AT_PASSTHROUGH)
     {

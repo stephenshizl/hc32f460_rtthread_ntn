@@ -1,0 +1,17 @@
+/* Copyright (c) 2026, youyoutech. SPDX-License-Identifier: Apache-2.0 */
+#ifndef __NTN_UPGRADE_ROM_H__
+#define __NTN_UPGRADE_ROM_H__
+
+#include <rtthread.h>
+
+#define NTN_ROM_PAGE    256U
+#define NTN_ROM_SECTOR 4096U
+
+rt_bool_t ntn_rom_open(rt_bool_t unlock);
+rt_bool_t ntn_rom_erase(rt_uint32_t address, rt_uint32_t sector_size);
+rt_bool_t ntn_rom_read(rt_uint32_t address, rt_uint8_t page[NTN_ROM_PAGE]);
+rt_bool_t ntn_rom_write(rt_uint32_t address, const rt_uint8_t *data, rt_size_t length);
+rt_bool_t ntn_rom_write_page(rt_uint8_t opcode, rt_uint32_t address, const rt_uint8_t page[NTN_ROM_PAGE]);
+rt_bool_t ntn_rom_verify_boot(void);
+
+#endif
