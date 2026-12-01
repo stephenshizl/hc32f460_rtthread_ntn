@@ -13,6 +13,7 @@
 #include <dev_spi_flash_sfud.h>
 #include <fal.h>
 #include "board_config.h"
+#include "ntn_stage_layout.h"
 
 #ifdef DBG_TAG
 #undef DBG_TAG
@@ -32,6 +33,16 @@
 #define QSPI_DEV_NAME   "qspi10"
 
 static rt_bool_t s_flash_init_ok = RT_FALSE;
+static rt_size_t s_ntn_stage_capacity;
+
+#define NTN_STAGE_EXPECTED(name, offset, size) { name, offset, size },
+static const struct
+{
+    const char *name;
+    long offset;
+    rt_size_t size;
+} ntn_stage_parts[] = { NTN_STAGE_PARTITIONS(NTN_STAGE_EXPECTED) };
+#undef NTN_STAGE_EXPECTED
 
 static rt_err_t flash_check_jedec_id(void)
 {
@@ -79,6 +90,39 @@ const struct fal_partition *app_flash_get_partition(const char *part_name)
         return RT_NULL;
     }
     return fal_partition_find(part_name);
+}
+
+rt_size_t app_flash_ntn_stage_capacity(void)
+{
+    return s_flash_init_ok ? s_ntn_stage_capacity : 0U;
+}
+
+static rt_bool_t flash_ntn_stage_valid(sfud_flash_t flash)
+{
+    rt_size_t i;
+    const struct fal_flash_dev *dev = fal_flash_device_find(FAL_USING_NOR_FLASH_DEV_NAME);
+
+    if (flash == RT_NULL || flash->chip.mf_id != 0x68U ||
+        flash->chip.type_id != 0x40U || flash->chip.capacity_id != 0x17U ||
+        flash->chip.capacity != NTN_STAGE_NOR_SIZE ||
+        flash->chip.erase_gran != NTN_STAGE_SECTOR_SIZE || dev == RT_NULL ||
+        dev->len != NTN_STAGE_NOR_SIZE || dev->blk_size != NTN_STAGE_SECTOR_SIZE)
+    {
+        return RT_FALSE;
+    }
+
+    for (i = 0U; i < sizeof(ntn_stage_parts) / sizeof(ntn_stage_parts[0]); i++)
+    {
+        const struct fal_partition *part = fal_partition_find(ntn_stage_parts[i].name);
+
+        if (part == RT_NULL || part->offset != ntn_stage_parts[i].offset ||
+            part->len != ntn_stage_parts[i].size ||
+            rt_strcmp(part->flash_name, FAL_USING_NOR_FLASH_DEV_NAME) != 0)
+        {
+            return RT_FALSE;
+        }
+    }
+    return RT_TRUE;
 }
 
 int app_flash_init(void)
@@ -136,6 +180,10 @@ int app_flash_init(void)
         return -RT_ERROR;
     }
 
+    if (flash_ntn_stage_valid(sfud_dev))
+    {
+        s_ntn_stage_capacity = NTN_STAGE_CACHE_SIZE;
+    }
     s_flash_init_ok = RT_TRUE;
     LOG_I("FAL partitions initialized successfully.");
     return RT_EOK;
@@ -170,19 +218,14 @@ static void flash_info(int argc, char **argv)
     rt_kprintf(" | %-14s | %-12s | %-10s | %-10s |\n", "Name", "Flash Dev", "Offset", "Length");
     rt_kprintf(" -------------------------------------------------------------\n");
 
-    const char *parts[] = { "app", "download", "factory", "kvdb", "store_forward", "reserved" };
-    for (int i = 0; i < sizeof(parts)/sizeof(parts[0]); i++)
+    rt_size_t part_count = 0U;
+    const struct fal_partition *parts = s_flash_init_ok ? fal_get_partition_table(&part_count) : RT_NULL;
+    for (rt_size_t i = 0; parts != RT_NULL && i < part_count; i++)
     {
-        const struct fal_partition *p = fal_partition_find(parts[i]);
-        if (p != RT_NULL)
-        {
-            rt_kprintf(" | %-14s | %-12s | 0x%08X | 0x%08X (%4d KB) |\n",
-                       p->name, p->flash_name, p->offset, p->len, p->len / 1024);
-        }
-        else
-        {
-            rt_kprintf(" | %-14s | [NOT REGISTERED]                          |\n", parts[i]);
-        }
+        const struct fal_partition *p = &parts[i];
+        rt_kprintf(" | %-16s | %-12s | 0x%08X | 0x%08X (%4d KB) |\n",
+                   p->name, p->flash_name, (unsigned int)p->offset,
+                   (unsigned int)p->len, (unsigned int)(p->len / 1024U));
     }
     rt_kprintf(" =============================================================\n\n");
 }
@@ -194,6 +237,12 @@ static void flash_bench(int argc, char **argv)
     if (argc > 1)
     {
         part_name = argv[1];
+    }
+
+    if (rt_strncmp(part_name, "ntn_", 4U) == 0)
+    {
+        rt_kprintf("Flash benchmark cannot use NTN upgrade partitions.\n");
+        return;
     }
 
     const struct fal_partition *part = fal_partition_find(part_name);

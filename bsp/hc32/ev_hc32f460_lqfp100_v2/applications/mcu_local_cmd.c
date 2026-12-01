@@ -1205,5 +1205,15 @@ rt_bool_t mcu_local_cmd_execute(const rt_uint8_t *line, rt_size_t line_len,
 #endif
         return RT_TRUE;
     }
+    if (cmd_is_query(cmd, "AT+MCUNTNUPG"))
+    {
+        const rt_size_t capacity = app_flash_ntn_stage_capacity();
+
+        rt_snprintf(response, response_size,
+                    "\r\n+MCUNTNUPG:{\"target\":\"ST1000\",\"supported\":false,"
+                    "\"storage_ready\":%s,\"cache_bytes\":%u}\r\nOK\r\n",
+                    capacity > 0U ? "true" : "false", (unsigned int)capacity);
+        return RT_TRUE;
+    }
     return RT_FALSE;
 }

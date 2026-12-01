@@ -445,6 +445,11 @@
               <FilePath>applications\mcu_local_cmd.c</FilePath>
             </File>
             <File>
+              <FileName>ntn_upgrade_wire.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>applications\ntn_upgrade_wire.c</FilePath>
+            </File>
+            <File>
               <FileName>raw_uplink.c</FileName>
               <FileType>1</FileType>
               <FilePath>applications\raw_uplink.c</FilePath>

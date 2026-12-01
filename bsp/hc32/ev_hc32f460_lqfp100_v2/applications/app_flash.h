@@ -33,6 +33,9 @@ int app_flash_init(void);
  */
 const struct fal_partition *app_flash_get_partition(const char *part_name);
 
+/* Bytes available for NTN staging, or zero if NOR geometry or layout is invalid. */
+rt_size_t app_flash_ntn_stage_capacity(void);
+
 #ifdef __cplusplus
 }
 #endif
