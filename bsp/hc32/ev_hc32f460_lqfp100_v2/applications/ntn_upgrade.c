@@ -158,7 +158,7 @@ static rt_bool_t backup_before_install(struct ntn_stage_record *record)
         return RT_FALSE;
     record->stamp++;
     record->nv_crc = 0U;
-    if (record->profile == 1U)
+    if (ntn_stage_profile_mask(record->profile) & NTN_SELECT_NV)
     {
         for (offset = 0U; offset < NTN_NV_BACKUP_SIZE; offset += NTN_ROM_SECTOR)
         {
@@ -178,7 +178,7 @@ static rt_bool_t load_backups(const struct ntn_stage_record *record)
     if (!ntn_stage_read_backup(RT_TRUE, 0U, s_table) || !table_valid(s_table) ||
         nupg_crc32(s_table, sizeof(s_table)) != record->table_crc)
         return RT_FALSE;
-    if (record->profile == 1U)
+    if (ntn_stage_profile_mask(record->profile) & NTN_SELECT_NV)
     {
         for (offset = 0U; offset < NTN_NV_BACKUP_SIZE; offset += NTN_ROM_SECTOR)
         {
@@ -292,8 +292,11 @@ static enum upgrade_error program_table(rt_uint32_t stamp)
 static enum upgrade_error install(struct ntn_stage_record record)
 {
     enum upgrade_error result;
+    rt_uint32_t mask = ntn_stage_profile_mask(record.profile);
 
     s_phase = PHASE_PROBE;
+    if (!pending(record.state) && record.profile > 1U && !ntn_rom_verify_boot())
+        return UPG_START;
     if (!ntn_rom_open(RT_TRUE))
         return UPG_ROM;
     if (!pending(record.state))
@@ -306,17 +309,26 @@ static enum upgrade_error install(struct ntn_stage_record record)
         return UPG_BACKUP;
 
     if (!save_phase(NTN_STAGE_INSTALLING, &record)) return UPG_STORAGE;
-    s_phase = PHASE_E31;
-    result = program_image(E31_ADDRESS, 0U, NTN_CA034_E31_SIZE, 0x265000U);
-    if (result != UPG_OK) return result;
-    s_phase = PHASE_DSP;
-    result = program_image(DSP_ADDRESS, NTN_CA034_E31_SIZE, NTN_CA034_DSP_SIZE, 0x60000U);
-    if (result != UPG_OK) return result;
-    s_phase = PHASE_BOOT;
-    result = program_image(BOOT_ADDRESS, NTN_CA034_E31_SIZE + NTN_CA034_DSP_SIZE,
-                            NTN_CA034_BOOT_SIZE, 0x1e000U);
-    if (result != UPG_OK) return result;
-    if (record.profile == 1U)
+    if (mask & NTN_SELECT_E31)
+    {
+        s_phase = PHASE_E31;
+        result = program_image(E31_ADDRESS, 0U, NTN_CA034_E31_SIZE, 0x265000U);
+        if (result != UPG_OK) return result;
+    }
+    if (mask & NTN_SELECT_DSP)
+    {
+        s_phase = PHASE_DSP;
+        result = program_image(DSP_ADDRESS, NTN_CA034_E31_SIZE, NTN_CA034_DSP_SIZE, 0x60000U);
+        if (result != UPG_OK) return result;
+    }
+    if (mask & NTN_SELECT_BOOT)
+    {
+        s_phase = PHASE_BOOT;
+        result = program_image(BOOT_ADDRESS, NTN_CA034_E31_SIZE + NTN_CA034_DSP_SIZE,
+                               NTN_CA034_BOOT_SIZE, 0x1e000U);
+        if (result != UPG_OK) return result;
+    }
+    if (mask & NTN_SELECT_NV)
     {
         s_phase = PHASE_NV;
         result = program_nv();
@@ -415,7 +427,7 @@ void ntn_upgrade_pc_enter(void)
 static void begin_job(enum upgrade_job job)
 {
     s_progress = 0U;
-    s_total = job == JOB_INSTALL ? ntn_stage_image_size(ntn_stage_current()->profile) : 0U;
+    s_total = job == JOB_INSTALL ? ntn_stage_install_size(ntn_stage_current()->profile) : 0U;
     s_error = UPG_OK;
     s_job = job;
     rt_sem_release(&s_work);
@@ -445,7 +457,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame)
     }
     if (pending(record->state))
         return UPG_BUSY;
-    if (frame->type == NUPG_BEGIN && length == 1U && frame->payload[0] <= 1U)
+    if (frame->type == NUPG_BEGIN && length == 1U && ntn_stage_profile_mask(frame->payload[0]) != 0U)
     {
         if (!power_ok() || !ntn_stage_save(NTN_STAGE_RECEIVING, frame->payload[0], 0U, 0U, 0U))
             return UPG_STORAGE;

@@ -21,6 +21,25 @@ static rt_bool_t s_loaded;
 static unsigned int s_slot;
 static rt_uint8_t s_compare[NUPG_MAX_PAYLOAD];
 
+rt_uint32_t ntn_stage_profile_mask(rt_uint32_t profile)
+{
+    if (profile == 0U) return NTN_SELECT_E31 | NTN_SELECT_DSP | NTN_SELECT_BOOT;
+    if (profile == 1U) return NTN_SELECT_E31 | NTN_SELECT_DSP | NTN_SELECT_BOOT | NTN_SELECT_NV;
+    if ((profile & 0xf0U) == 0x10U && (profile & 0x0fU) != 0U)
+        return profile & 0x0fU;
+    return 0U;
+}
+
+rt_uint32_t ntn_stage_install_size(rt_uint32_t profile)
+{
+    rt_uint32_t mask = ntn_stage_profile_mask(profile);
+
+    return ((mask & NTN_SELECT_E31) ? NTN_CA034_E31_SIZE : 0U) +
+           ((mask & NTN_SELECT_DSP) ? NTN_CA034_DSP_SIZE : 0U) +
+           ((mask & NTN_SELECT_BOOT) ? NTN_CA034_BOOT_SIZE : 0U) +
+           ((mask & NTN_SELECT_NV) ? NTN_CA034_NV_SIZE : 0U);
+}
+
 static rt_bool_t erased(const void *data, rt_size_t length)
 {
     const rt_uint8_t *bytes = data;
@@ -32,7 +51,7 @@ static rt_bool_t erased(const void *data, rt_size_t length)
 static rt_bool_t meta_valid(const struct ntn_stage_record *record)
 {
     return record->magic == META_MAGIC && record->commit == META_COMMIT &&
-           record->generation != 0U && record->profile <= 1U &&
+           record->generation != 0U && ntn_stage_profile_mask(record->profile) != 0U &&
            record->state >= NTN_STAGE_RECEIVING && record->state <= NTN_STAGE_COMPLETE &&
            nupg_crc32((const rt_uint8_t *)record, offsetof(struct ntn_stage_record, crc)) == record->crc;
 }
@@ -110,7 +129,8 @@ rt_bool_t ntn_stage_save(enum ntn_stage_state state, rt_uint32_t profile,
 
 rt_uint32_t ntn_stage_image_size(rt_uint32_t profile)
 {
-    return NTN_CA034_NV_OFFSET + (profile == 1U ? NTN_CA034_NV_SIZE : 0U);
+    rt_uint32_t mask = ntn_stage_profile_mask(profile);
+    return mask ? NTN_CA034_NV_OFFSET + ((mask & NTN_SELECT_NV) ? NTN_CA034_NV_SIZE : 0U) : 0U;
 }
 
 rt_bool_t ntn_stage_read(rt_uint32_t offset, rt_uint8_t *data, rt_size_t length)
@@ -151,13 +171,55 @@ rt_bool_t ntn_stage_check_image(rt_uint32_t profile)
         {0x08,0x02,0x28,0xe7,0xcd,0xd4,0xd2,0x61,0x3a,0x50,0x18,0xce,0x47,0x4e,0x5a,0x76,
          0xf2,0x74,0x7d,0x99,0x3f,0x9f,0x89,0x5b,0xf2,0x82,0xf1,0x24,0x1d,0xfb,0x0a,0xc3}
     };
+    static const rt_uint8_t component_hashes[4][32] = {
+        {0x02,0x0a,0x16,0x24,0x10,0x06,0xc5,0xb7,0x26,0x7f,0xc8,0x51,0x43,0x5d,0x7b,0x10,
+         0xf1,0xdd,0xef,0x5c,0xcd,0x8a,0x0c,0xa0,0xe1,0xf5,0x0e,0xf6,0xb7,0x74,0x72,0xb0},
+        {0x33,0x6c,0x1e,0x45,0x0f,0xab,0xe1,0x4c,0x9b,0xa3,0x44,0xf3,0x0f,0x75,0x1b,0xbf,
+         0x4e,0x76,0xb8,0x85,0x93,0xc7,0x9a,0x8b,0x9e,0x71,0x06,0xf1,0xfe,0x4d,0xd2,0xa7},
+        {0xcd,0xe2,0x34,0x23,0xdd,0x56,0x35,0x7b,0xd3,0x48,0x8c,0xe3,0xca,0xb9,0xdb,0x56,
+         0x63,0x7d,0x77,0xff,0x92,0xe6,0x14,0x0d,0x1b,0x88,0x35,0x17,0x04,0xc5,0x7f,0xad},
+        {0xbd,0x2b,0x65,0xdc,0xca,0xf6,0xac,0x77,0x37,0x09,0x93,0x24,0x42,0xa5,0xa3,0xe3,
+         0x69,0x22,0x5b,0x09,0xe7,0x18,0xb9,0x5c,0x63,0x20,0x51,0x43,0xf6,0xc7,0xea,0xb5}
+    };
+    static const rt_uint32_t component_sizes[4] = {
+        NTN_CA034_E31_SIZE, NTN_CA034_DSP_SIZE, NTN_CA034_BOOT_SIZE, NTN_CA034_NV_SIZE
+    };
     struct ntn_sha256 hash;
     rt_uint8_t digest[32];
     rt_uint32_t size = ntn_stage_image_size(profile);
-    rt_uint32_t offset;
+    rt_uint32_t offset, base = 0U, i;
 
-    if (profile > 1U)
+    if (size == 0U)
         return RT_FALSE;
+    if (profile > 1U)
+    {
+        rt_uint32_t mask = ntn_stage_profile_mask(profile);
+
+        for (i = 0U; i < 4U; ++i)
+        {
+            if (mask & (1U << i))
+            {
+                ntn_sha256_init(&hash);
+                for (offset = 0U; offset < component_sizes[i]; )
+                {
+                    rt_size_t count = component_sizes[i] - offset;
+                    if (count > sizeof(s_compare)) count = sizeof(s_compare);
+                    if (!ntn_stage_read(base + offset, s_compare, count)) return RT_FALSE;
+                    ntn_sha256_update(&hash, s_compare, count);
+                    offset += count;
+                    if ((offset & 0x7fffU) == 0U)
+                    {
+                        task_wdt_heartbeat_by_name("ntnupg");
+                        rt_thread_mdelay(1U);
+                    }
+                }
+                ntn_sha256_finish(&hash, digest);
+                if (memcmp(digest, component_hashes[i], sizeof(digest)) != 0) return RT_FALSE;
+            }
+            base += component_sizes[i];
+        }
+        return RT_TRUE;
+    }
     ntn_sha256_init(&hash);
     for (offset = 0U; offset < size; )
     {
