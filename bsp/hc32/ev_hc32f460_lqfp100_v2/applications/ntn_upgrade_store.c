@@ -12,6 +12,7 @@
 #define META_COMMIT   0x54494d43U
 
 typedef char ntn_stage_record_layout[(sizeof(struct ntn_stage_record) == 256U &&
+    sizeof(struct ntn_stage_manifest) == NTN_MANIFEST_SIZE &&
     offsetof(struct ntn_stage_record, crc) == 248U &&
     offsetof(struct ntn_stage_record, commit) == 252U) ? 1 : -1];
 
@@ -20,24 +21,79 @@ static struct ntn_stage_record s_record;
 static rt_bool_t s_loaded;
 static unsigned int s_slot;
 static rt_uint8_t s_compare[NUPG_MAX_PAYLOAD];
+static const rt_uint32_t legacy_sizes[NTN_COMPONENT_COUNT] = {
+    NTN_CA034_E31_SIZE, NTN_CA034_DSP_SIZE, NTN_CA034_BOOT_SIZE, NTN_CA034_NV_SIZE
+};
 
 rt_uint32_t ntn_stage_profile_mask(rt_uint32_t profile)
 {
     if (profile == 0U) return NTN_SELECT_E31 | NTN_SELECT_DSP | NTN_SELECT_BOOT;
     if (profile == 1U) return NTN_SELECT_E31 | NTN_SELECT_DSP | NTN_SELECT_BOOT | NTN_SELECT_NV;
-    if ((profile & 0xf0U) == 0x10U && (profile & 0x0fU) != 0U)
+    if (((profile & ~0x0fU) == 0x10U || (profile & ~0x0fU) == NTN_DYNAMIC_PROFILE) &&
+        (profile & 0x0fU) != 0U)
         return profile & 0x0fU;
     return 0U;
 }
 
-rt_uint32_t ntn_stage_install_size(rt_uint32_t profile)
+rt_bool_t ntn_stage_manifest_valid(rt_uint32_t profile, const struct ntn_stage_manifest *manifest)
 {
+    static const rt_uint32_t limits[NTN_COMPONENT_COUNT] = {
+        NTN_E31_PART_SIZE, NTN_DSP_PART_SIZE, NTN_BOOT_PART_SIZE, NTN_CA034_NV_SIZE
+    };
     rt_uint32_t mask = ntn_stage_profile_mask(profile);
+    rt_uint32_t total = 0U;
+    unsigned int i;
 
-    return ((mask & NTN_SELECT_E31) ? NTN_CA034_E31_SIZE : 0U) +
-           ((mask & NTN_SELECT_DSP) ? NTN_CA034_DSP_SIZE : 0U) +
-           ((mask & NTN_SELECT_BOOT) ? NTN_CA034_BOOT_SIZE : 0U) +
-           ((mask & NTN_SELECT_NV) ? NTN_CA034_NV_SIZE : 0U);
+    if ((profile & ~0x0fU) != NTN_DYNAMIC_PROFILE || mask == 0U || !manifest)
+        return RT_FALSE;
+    for (i = 0U; i < NTN_COMPONENT_COUNT; ++i)
+    {
+        rt_uint32_t size = manifest->sizes[i];
+
+        if ((mask & (1U << i)) ? (size == 0U || size > limits[i]) : (size != 0U))
+            return RT_FALSE;
+        total += size;
+    }
+    if (total > NTN_NV_BACKUP_OFFSET ||
+        ((mask & NTN_SELECT_NV) && manifest->sizes[3] != NTN_CA034_NV_SIZE))
+        return RT_FALSE;
+    for (i = 0U; i < NTN_VERSION_SIZE && manifest->version[i] != '\0'; ++i)
+    {
+        char ch = manifest->version[i];
+        if (!(ch >= 'A' && ch <= 'Z') && !(ch >= '0' && ch <= '9') && ch != '_')
+            return RT_FALSE;
+    }
+    return i < NTN_VERSION_SIZE &&
+           ((mask & (NTN_SELECT_E31 | NTN_SELECT_DSP)) ? i > 0U : i == 0U);
+}
+
+rt_uint32_t ntn_stage_component_size(const struct ntn_stage_record *record, unsigned int component)
+{
+    if (record->profile >= NTN_DYNAMIC_PROFILE)
+        return record->manifest.sizes[component];
+    return legacy_sizes[component];
+}
+
+rt_uint32_t ntn_stage_component_offset(const struct ntn_stage_record *record, unsigned int component)
+{
+    rt_uint32_t offset = 0U;
+    unsigned int i;
+
+    for (i = 0U; i < component; ++i)
+        offset += ntn_stage_component_size(record, i);
+    return offset;
+}
+
+rt_uint32_t ntn_stage_install_size(const struct ntn_stage_record *record)
+{
+    rt_uint32_t mask = ntn_stage_profile_mask(record->profile);
+    rt_uint32_t total = 0U;
+    unsigned int i;
+
+    for (i = 0U; i < NTN_COMPONENT_COUNT; ++i)
+        if (mask & (1U << i))
+            total += ntn_stage_component_size(record, i);
+    return total;
 }
 
 static rt_bool_t erased(const void *data, rt_size_t length)
@@ -52,6 +108,8 @@ static rt_bool_t meta_valid(const struct ntn_stage_record *record)
 {
     return record->magic == META_MAGIC && record->commit == META_COMMIT &&
            record->generation != 0U && ntn_stage_profile_mask(record->profile) != 0U &&
+           (record->profile < NTN_DYNAMIC_PROFILE ||
+            ntn_stage_manifest_valid(record->profile, &record->manifest)) &&
            record->state >= NTN_STAGE_RECEIVING && record->state <= NTN_STAGE_COMPLETE &&
            nupg_crc32((const rt_uint8_t *)record, offsetof(struct ntn_stage_record, crc)) == record->crc;
 }
@@ -94,8 +152,9 @@ const struct ntn_stage_record *ntn_stage_current(void)
     return &s_record;
 }
 
-rt_bool_t ntn_stage_save(enum ntn_stage_state state, rt_uint32_t profile,
-                         rt_uint32_t table_crc, rt_uint32_t nv_crc, rt_uint32_t stamp)
+static rt_bool_t save_record(enum ntn_stage_state state, rt_uint32_t profile,
+                             rt_uint32_t table_crc, rt_uint32_t nv_crc, rt_uint32_t stamp,
+                             const struct ntn_stage_manifest *manifest)
 {
     struct ntn_stage_record record = {0};
     struct ntn_stage_record verify;
@@ -112,6 +171,8 @@ rt_bool_t ntn_stage_save(enum ntn_stage_state state, rt_uint32_t profile,
     record.table_crc = table_crc;
     record.nv_crc = nv_crc;
     record.stamp = stamp;
+    if (manifest)
+        record.manifest = *manifest;
     record.crc = nupg_crc32((const rt_uint8_t *)&record, offsetof(struct ntn_stage_record, crc));
     record.commit = META_COMMIT;
     if (fal_partition_erase(part, 0U, NTN_ROM_SECTOR) != NTN_ROM_SECTOR ||
@@ -127,9 +188,26 @@ rt_bool_t ntn_stage_save(enum ntn_stage_state state, rt_uint32_t profile,
     return RT_TRUE;
 }
 
-rt_uint32_t ntn_stage_image_size(rt_uint32_t profile)
+rt_bool_t ntn_stage_save(enum ntn_stage_state state, rt_uint32_t profile,
+                         rt_uint32_t table_crc, rt_uint32_t nv_crc, rt_uint32_t stamp)
 {
-    rt_uint32_t mask = ntn_stage_profile_mask(profile);
+    return save_record(state, profile, table_crc, nv_crc, stamp,
+                       profile >= NTN_DYNAMIC_PROFILE ? &s_record.manifest : RT_NULL);
+}
+
+rt_bool_t ntn_stage_begin(rt_uint32_t profile, const struct ntn_stage_manifest *manifest)
+{
+    if (profile >= NTN_DYNAMIC_PROFILE && !ntn_stage_manifest_valid(profile, manifest))
+        return RT_FALSE;
+    return save_record(NTN_STAGE_RECEIVING, profile, 0U, 0U, 0U, manifest);
+}
+
+rt_uint32_t ntn_stage_image_size(const struct ntn_stage_record *record)
+{
+    rt_uint32_t mask = ntn_stage_profile_mask(record->profile);
+
+    if (record->profile >= NTN_DYNAMIC_PROFILE)
+        return ntn_stage_install_size(record);
     return mask ? NTN_CA034_NV_OFFSET + ((mask & NTN_SELECT_NV) ? NTN_CA034_NV_SIZE : 0U) : 0U;
 }
 
@@ -163,7 +241,21 @@ rt_bool_t ntn_stage_receive(rt_uint32_t offset, const rt_uint8_t *data, rt_size_
     return ntn_stage_read(offset, s_compare, length) && memcmp(s_compare, data, length) == 0;
 }
 
-rt_bool_t ntn_stage_check_image(rt_uint32_t profile)
+static rt_bool_t check_nv_page(const rt_uint8_t *data)
+{
+    rt_uint8_t crc = 0xffU;
+    unsigned int i;
+
+    for (i = 0U; i < NTN_CA034_NV_SIZE; ++i)
+    {
+        if (i >= 423U && data[i] != 0U)
+            return RT_FALSE;
+        crc ^= data[i];
+    }
+    return crc == 0U;
+}
+
+rt_bool_t ntn_stage_check_image(const struct ntn_stage_record *record)
 {
     static const rt_uint8_t hashes[2][32] = {
         {0x83,0xbc,0x87,0x2f,0x82,0xa0,0x64,0xae,0xde,0x61,0x58,0x3a,0x85,0xb9,0x16,0x47,
@@ -181,30 +273,65 @@ rt_bool_t ntn_stage_check_image(rt_uint32_t profile)
         {0xbd,0x2b,0x65,0xdc,0xca,0xf6,0xac,0x77,0x37,0x09,0x93,0x24,0x42,0xa5,0xa3,0xe3,
          0x69,0x22,0x5b,0x09,0xe7,0x18,0xb9,0x5c,0x63,0x20,0x51,0x43,0xf6,0xc7,0xea,0xb5}
     };
-    static const rt_uint32_t component_sizes[4] = {
-        NTN_CA034_E31_SIZE, NTN_CA034_DSP_SIZE, NTN_CA034_BOOT_SIZE, NTN_CA034_NV_SIZE
-    };
     struct ntn_sha256 hash;
     rt_uint8_t digest[32];
-    rt_uint32_t size = ntn_stage_image_size(profile);
-    rt_uint32_t offset, base = 0U, i;
+    rt_uint32_t profile = record->profile;
+    rt_uint32_t size = ntn_stage_image_size(record);
+    rt_uint32_t offset, i;
 
-    if (size == 0U)
+    if (size == 0U || (profile >= NTN_DYNAMIC_PROFILE &&
+        !ntn_stage_manifest_valid(profile, &record->manifest)))
         return RT_FALSE;
     if (profile > 1U)
     {
         rt_uint32_t mask = ntn_stage_profile_mask(profile);
 
-        for (i = 0U; i < 4U; ++i)
+        for (i = 0U; i < NTN_COMPONENT_COUNT; ++i)
         {
             if (mask & (1U << i))
             {
+                rt_uint32_t component_size = ntn_stage_component_size(record, i);
+                rt_uint32_t base = ntn_stage_component_offset(record, i);
+                const rt_uint8_t *expected = profile >= NTN_DYNAMIC_PROFILE ?
+                    record->manifest.hashes[i] : component_hashes[i];
+                rt_bool_t scan_version = profile >= NTN_DYNAMIC_PROFILE && i == 0U;
+                rt_bool_t version_found = !scan_version;
+                rt_size_t matched = 0U;
+                const char *version = record->manifest.version;
+                rt_size_t version_size = scan_version ? strlen(version) : 0U;
+
                 ntn_sha256_init(&hash);
-                for (offset = 0U; offset < component_sizes[i]; )
+                for (offset = 0U; offset < component_size; )
                 {
-                    rt_size_t count = component_sizes[i] - offset;
+                    rt_size_t count = component_size - offset;
                     if (count > sizeof(s_compare)) count = sizeof(s_compare);
                     if (!ntn_stage_read(base + offset, s_compare, count)) return RT_FALSE;
+                    if (profile >= NTN_DYNAMIC_PROFILE && offset == 0U)
+                    {
+                        if (i == 1U && (count < 4U || memcmp(s_compare, "DSP0", 4U) != 0))
+                            return RT_FALSE;
+                        if (i == 3U && !check_nv_page(s_compare))
+                            return RT_FALSE;
+                    }
+                    if (!version_found)
+                    {
+                        rt_size_t j;
+
+                        for (j = 0U; j < count; ++j)
+                        {
+                            char ch = (char)s_compare[j];
+
+                            if (ch == version[matched])
+                                ++matched;
+                            else
+                                matched = ch == version[0] ? 1U : 0U;
+                            if (matched == version_size)
+                            {
+                                version_found = RT_TRUE;
+                                break;
+                            }
+                        }
+                    }
                     ntn_sha256_update(&hash, s_compare, count);
                     offset += count;
                     if ((offset & 0x7fffU) == 0U)
@@ -214,9 +341,8 @@ rt_bool_t ntn_stage_check_image(rt_uint32_t profile)
                     }
                 }
                 ntn_sha256_finish(&hash, digest);
-                if (memcmp(digest, component_hashes[i], sizeof(digest)) != 0) return RT_FALSE;
+                if (!version_found || memcmp(digest, expected, sizeof(digest)) != 0) return RT_FALSE;
             }
-            base += component_sizes[i];
         }
         return RT_TRUE;
     }

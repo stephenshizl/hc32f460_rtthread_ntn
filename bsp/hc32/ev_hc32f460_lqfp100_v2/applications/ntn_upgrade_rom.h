@@ -12,6 +12,6 @@ rt_bool_t ntn_rom_erase(rt_uint32_t address, rt_uint32_t sector_size);
 rt_bool_t ntn_rom_read(rt_uint32_t address, rt_uint8_t page[NTN_ROM_PAGE]);
 rt_bool_t ntn_rom_write(rt_uint32_t address, const rt_uint8_t *data, rt_size_t length);
 rt_bool_t ntn_rom_write_page(rt_uint8_t opcode, rt_uint32_t address, const rt_uint8_t page[NTN_ROM_PAGE]);
-rt_bool_t ntn_rom_verify_boot(void);
+rt_bool_t ntn_rom_verify_boot(const char *expected_version);
 
 #endif

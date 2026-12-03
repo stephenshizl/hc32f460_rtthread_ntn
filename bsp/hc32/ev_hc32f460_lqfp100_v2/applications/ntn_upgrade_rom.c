@@ -130,7 +130,7 @@ rt_bool_t ntn_rom_write_page(rt_uint8_t opcode, rt_uint32_t address, const rt_ui
     return rom_send(frame, sizeof(frame)) && rom_ack(3000U);
 }
 
-rt_bool_t ntn_rom_verify_boot(void)
+rt_bool_t ntn_rom_verify_boot(const char *expected_version)
 {
     static const rt_uint8_t command[] = "AT+CGMR\r";
     unsigned int attempt;
@@ -158,8 +158,8 @@ rt_bool_t ntn_rom_verify_boot(void)
                 line[used] = '\0';
                 if (!truncated && strcmp(line, "OK") == 0 && version)
                     return RT_TRUE;
-                if (!truncated && strcmp(line, "firmware:V00_R005_CA034") == 0)
-                    version = RT_TRUE;
+                if (!truncated && strncmp(line, "firmware:", 9U) == 0 && line[9] != '\0')
+                    version = expected_version[0] == '\0' || strcmp(line + 9, expected_version) == 0;
                 used = 0U;
                 truncated = RT_FALSE;
             }
