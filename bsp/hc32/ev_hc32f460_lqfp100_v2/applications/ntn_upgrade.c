@@ -191,13 +191,13 @@ static rt_bool_t read_sector(rt_uint32_t address, rt_uint8_t *data)
     return RT_TRUE;
 }
 
-static enum upgrade_error preflight(void)
+static enum upgrade_error preflight(rt_bool_t require_live_table)
 {
     unsigned int p;
 
-    if (!ntn_rom_read(0U, s_table))
+    if (!ntn_rom_read(0U, require_live_table ? s_table : s_page))
         return UPG_READ;
-    if (!table_valid(s_table))
+    if (require_live_table && !table_valid(s_table))
         return UPG_LAYOUT;
     for (p = 0U; p < 16U; ++p)
     {
@@ -211,12 +211,12 @@ static enum upgrade_error preflight(void)
         if (memcmp(s_block + p * NTN_ROM_PAGE, s_page, NTN_ROM_PAGE) != 0)
             return UPG_COMPARE;
     }
-    if (memcmp(s_table, s_block, NTN_ROM_PAGE) == 0)
+    if (require_live_table && memcmp(s_table, s_block, NTN_ROM_PAGE) == 0)
         return UPG_COMPARE;
     return UPG_OK;
 }
 
-static enum upgrade_error open_rom_auto_baud(rt_bool_t unlock)
+static enum upgrade_error open_rom_auto_baud(rt_bool_t unlock, rt_bool_t require_live_table)
 {
     static const rt_uint32_t tiers[] = { 1500000U, 921600U, 460800U, 230400U, 115200U };
     enum upgrade_error last_err = UPG_ROM;
@@ -235,10 +235,10 @@ static enum upgrade_error open_rom_auto_baud(rt_bool_t unlock)
             last_err = UPG_ROM;
             continue;
         }
-        last_err = preflight();
+        last_err = preflight(require_live_table);
         if (last_err == UPG_OK)
             return UPG_OK;
-        if (tiers[i] == 115200U && last_err == UPG_LAYOUT)
+        if (require_live_table && tiers[i] == 115200U && last_err == UPG_LAYOUT)
             return UPG_LAYOUT;
     }
     return last_err;
@@ -501,17 +501,17 @@ static enum upgrade_error install(struct ntn_stage_record record)
         record.profile > 1U;
     unsigned int i;
 
+    rt_bool_t resuming = pending(record.state);
+
     s_phase = PHASE_PROBE;
-    if (!pending(record.state) && partial && !ntn_rom_verify_boot(version))
+    if (!resuming && partial && !ntn_rom_verify_boot(version))
         return dynamic ? UPG_VERSION : UPG_START;
-    result = open_rom_auto_baud(RT_TRUE);
+    if (resuming && !load_backups(&record))
+        return UPG_BACKUP;
+    result = open_rom_auto_baud(RT_TRUE, !resuming);
     if (result != UPG_OK)
         return result;
-    if (!pending(record.state))
-    {
-        if (!backup_before_install(&record)) return UPG_BACKUP;
-    }
-    else if (!load_backups(&record))
+    if (!resuming && !backup_before_install(&record))
         return UPG_BACKUP;
 
     if (!save_phase(NTN_STAGE_INSTALLING, &record)) return UPG_STORAGE;
@@ -569,7 +569,7 @@ static enum upgrade_error run_job(enum upgrade_job job)
     if (job == JOB_PROBE)
     {
         s_phase = PHASE_PROBE;
-        result = open_rom_auto_baud(RT_FALSE);
+        result = open_rom_auto_baud(RT_FALSE, RT_TRUE);
         (void)ntn_rom_set_baud(115200U);
         if (!ntn_upgrade_recovery_pending())
             hw_ntn_start_mode(RT_FALSE);

@@ -375,12 +375,14 @@ enum ntn_inflate_status ntn_inflate_push(struct ntn_inflate *st,
                             NEED_BITS(3U, 9);
                             rep = 3U + (unsigned int)PEEK_BITS(3U);
                             DROP_BITS(3U);
+                            val = 0U;
                         }
                         else if (st->rep_sym == 18U)
                         {
                             NEED_BITS(7U, 10);
                             rep = 11U + (unsigned int)PEEK_BITS(7U);
                             DROP_BITS(7U);
+                            val = 0U;
                         }
                         else
                             return NTN_INFLATE_ERR;
