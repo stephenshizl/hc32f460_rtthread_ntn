@@ -67,6 +67,7 @@ static rt_bool_t rom_ack(rt_uint32_t timeout_ms)
 static rt_bool_t rom_unlock(const rt_uint8_t command[10], const char echo[24])
 {
     rt_uint8_t response[24];
+    ntn_upgrade_uart_flush();
     return rom_send(command, 10U) &&
            ntn_upgrade_uart_read(response, sizeof(response), 1000U) == sizeof(response) &&
            memcmp(response, echo, sizeof(response)) == 0;
@@ -137,10 +138,12 @@ rt_bool_t ntn_rom_set_baud(rt_uint32_t baud_rate)
     if (i == sizeof(table) / sizeof(table[0]))
         return RT_FALSE;
 
+    ntn_upgrade_uart_flush();
     if (!rom_send(clk_cfg, sizeof(clk_cfg)) || !rom_ack(1000U))
         return RT_FALSE;
     set_cmd[1] = table[i].index;
     set_cmd[2] = rom_xor(0xffU, set_cmd, 2U);
+    ntn_upgrade_uart_flush();
     if (!rom_send(set_cmd, sizeof(set_cmd)) || !rom_ack(1000U))
         return RT_FALSE;
 
@@ -159,6 +162,7 @@ rt_bool_t ntn_rom_erase(rt_uint32_t address, rt_uint32_t sector_size)
     frame[0] = sector_size == NTN_ROM_BLOCK_64K ? 0xd8U : 0x20U;
     rom_put_be32(frame + 1, address);
     frame[5] = rom_xor(0xffU, frame, 5U);
+    ntn_upgrade_uart_flush();
     return rom_send(frame, sizeof(frame)) && rom_ack(3000U);
 }
 
@@ -174,6 +178,7 @@ rt_bool_t ntn_rom_read(rt_uint32_t address, rt_uint8_t page[NTN_ROM_PAGE])
     }
     rom_put_be32(frame + 1, address);
     frame[5] = rom_xor(0xffU, frame, 5U);
+    ntn_upgrade_uart_flush();
     if (!rom_send(frame, sizeof(frame)))
         return RT_FALSE;
     got = ntn_upgrade_uart_read(page, NTN_ROM_PAGE, 80U);
@@ -212,6 +217,7 @@ rt_bool_t ntn_rom_write_begin(rt_uint32_t address, rt_size_t total_length, rt_ui
         header_len = 9U;
     }
     *checksum = rom_xor(0xffU, header, header_len);
+    ntn_upgrade_uart_flush();
     if (!rom_send(header, header_len))
         return RT_FALSE;
     s_header_tick = rt_tick_get();
@@ -260,6 +266,7 @@ rt_bool_t ntn_rom_write_page(rt_uint8_t opcode, rt_uint32_t address, const rt_ui
     rom_put_be32(frame + 1, address);
     memcpy(frame + 5, page, NTN_ROM_PAGE);
     frame[261] = rom_xor(0xffU, frame, 261U);
+    ntn_upgrade_uart_flush();
     return rom_send(frame, sizeof(frame)) && rom_ack(3000U);
 }
 

@@ -343,14 +343,7 @@ static enum upgrade_error verify_or_repair_sector(rt_uint32_t sec_addr,
             if (!power_ok()) return UPG_STORAGE;
             if (!ntn_rom_erase(sec_addr, NTN_ROM_SECTOR)) return UPG_ERASE;
             if (!ntn_rom_write(sec_addr, expected, NTN_ROM_SECTOR))
-            {
-                enum ntn_rom_status st = ntn_rom_last_status();
-                last_err = (st == NTN_ROM_ERR_UART || st == NTN_ROM_ERR_TIMEOUT) ? UPG_WRITE : UPG_COMPARE;
-                force_rewrite = RT_FALSE;
-                if (last_err == UPG_WRITE)
-                    return UPG_WRITE;
-                continue;
-            }
+                return UPG_WRITE;
             matched = RT_TRUE;
             force_rewrite = RT_FALSE;
         }
@@ -379,6 +372,8 @@ static enum upgrade_error verify_or_repair_sector(rt_uint32_t sec_addr,
             }
             if (!page_ok)
             {
+                if (page_err == UPG_READ)
+                    return UPG_READ;
                 last_err = page_err;
                 matched = RT_FALSE;
                 break;
@@ -434,6 +429,8 @@ static enum upgrade_error program_image(rt_uint32_t address, rt_uint32_t cache,
 
         burst_ok = ntn_rom_write(address + offset, s_block, chunk_data);
         beat();
+        if (!burst_ok)
+            return UPG_WRITE;
 
         for (sec = 0U; sec < chunk_span; sec += NTN_ROM_SECTOR)
         {
@@ -442,7 +439,7 @@ static enum upgrade_error program_image(rt_uint32_t address, rt_uint32_t cache,
 
             if (sec_bytes > NTN_ROM_SECTOR)
                 sec_bytes = NTN_ROM_SECTOR;
-            result = verify_or_repair_sector(address + sec_off, s_block + sec, !burst_ok);
+            result = verify_or_repair_sector(address + sec_off, s_block + sec, RT_FALSE);
             if (result != UPG_OK)
                 return result;
             s_progress += sec_bytes;
@@ -596,7 +593,10 @@ static enum upgrade_error run_job(enum upgrade_job job)
             if (io_err)
                 return UPG_STORAGE;
             if (record.state == NTN_STAGE_READY || record.state == NTN_STAGE_COMPLETE)
-                (void)ntn_stage_invalidate();
+            {
+                if (!power_ok() || !ntn_stage_invalidate())
+                    return UPG_STORAGE;
+            }
             return UPG_IMAGE;
         }
         if (job == JOB_HASH)
