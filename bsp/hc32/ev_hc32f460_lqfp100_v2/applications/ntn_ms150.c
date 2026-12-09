@@ -134,7 +134,9 @@ static volatile rt_bool_t _upgrade_uart;
 static volatile rt_size_t _upgrade_wait_len;
 static rt_uint32_t _upgrade_baud = NTN_DEFAULT_BAUDRATE;
 static struct rt_ringbuffer _upgrade_ring;
-static rt_uint8_t _upgrade_buf[256];
+static rt_uint8_t _upgrade_buf[512] __attribute__((aligned(4)));
+static stc_dma_llp_descriptor_t _upgrade_dma_llp __attribute__((aligned(16)));
+static rt_uint16_t _upgrade_dma_tail;
 static struct rt_semaphore _upgrade_rx;
 static rt_bool_t _upgrade_rx_overrun;
 
@@ -1722,6 +1724,71 @@ rt_bool_t ntn_debug_lock_is_held(void)
     return _debug_locked;
 }
 
+static void upgrade_dma_rx_start(void)
+{
+    stc_dma_init_t dma_init;
+    stc_dma_llp_init_t llp_init;
+    rt_uint8_t drain[64];
+
+    USART_FuncCmd(CM_USART3, USART_INT_RX, DISABLE);
+    if (_ntn_dev != RT_NULL)
+    {
+        while (rt_device_read(_ntn_dev, 0, drain, sizeof(drain)) > 0U) {}
+    }
+    if (SET == USART_GetStatus(CM_USART3, USART_FLAG_RX_FULL))
+    {
+        (void)USART_ReadData(CM_USART3);
+    }
+    USART_ClearStatus(CM_USART3, USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN);
+
+    FCG_Fcg0PeriphClockCmd(FCG0_PERIPH_DMA1 | FCG0_PERIPH_AOS, ENABLE);
+    DMA_ChCmd(CM_DMA1, DMA_CH2, DISABLE);
+    DMA_ClearTransCompleteStatus(CM_DMA1, DMA_FLAG_TC_CH2 | DMA_FLAG_BTC_CH2);
+
+    (void)DMA_StructInit(&dma_init);
+    dma_init.u32IntEn = DMA_INT_DISABLE;
+    dma_init.u32SrcAddr = (uint32_t)(&CM_USART3->RDR);
+    dma_init.u32DestAddr = (uint32_t)_upgrade_buf;
+    dma_init.u32DataWidth = DMA_DATAWIDTH_8BIT;
+    dma_init.u32BlockSize = 1UL;
+    dma_init.u32TransCount = sizeof(_upgrade_buf);
+    dma_init.u32SrcAddrInc = DMA_SRC_ADDR_FIX;
+    dma_init.u32DestAddrInc = DMA_DEST_ADDR_INC;
+    (void)DMA_Init(CM_DMA1, DMA_CH2, &dma_init);
+
+    (void)DMA_LlpStructInit(&llp_init);
+    llp_init.u32State = DMA_LLP_ENABLE;
+    llp_init.u32Mode = DMA_LLP_WAIT;
+    llp_init.u32Addr = (uint32_t)&_upgrade_dma_llp;
+    (void)DMA_LlpInit(CM_DMA1, DMA_CH2, &llp_init);
+
+    _upgrade_dma_llp.SARx = dma_init.u32SrcAddr;
+    _upgrade_dma_llp.DARx = dma_init.u32DestAddr;
+    _upgrade_dma_llp.DTCTLx = ((uint32_t)sizeof(_upgrade_buf) << DMA_DTCTL_CNT_POS) |
+                              (1UL << DMA_DTCTL_BLKSIZE_POS);
+    _upgrade_dma_llp.LLPx = (uint32_t)&_upgrade_dma_llp;
+    _upgrade_dma_llp.CHCTLx = dma_init.u32SrcAddrInc | dma_init.u32DestAddrInc |
+                              dma_init.u32DataWidth | llp_init.u32State |
+                              llp_init.u32Mode | dma_init.u32IntEn;
+
+    AOS_SetTriggerEventSrc(AOS_DMA1_2, EVT_SRC_USART3_RI);
+    DMA_Cmd(CM_DMA1, ENABLE);
+    DMA_ChCmd(CM_DMA1, DMA_CH2, ENABLE);
+    _upgrade_dma_tail = 0U;
+    _upgrade_rx_overrun = RT_FALSE;
+}
+
+static void upgrade_dma_rx_stop(void)
+{
+    DMA_ChCmd(CM_DMA1, DMA_CH2, DISABLE);
+    if (SET == USART_GetStatus(CM_USART3, USART_FLAG_RX_FULL))
+    {
+        (void)USART_ReadData(CM_USART3);
+    }
+    USART_ClearStatus(CM_USART3, USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN);
+    USART_FuncCmd(CM_USART3, USART_INT_RX, ENABLE);
+}
+
 rt_err_t ntn_upgrade_uart_acquire(void)
 {
     if (!_inited || rt_mutex_take(&_mutex_cmd, 0) != RT_EOK)
@@ -1743,7 +1810,7 @@ void ntn_upgrade_uart_release(void)
     {
         (void)ntn_upgrade_uart_set_baud(NTN_DEFAULT_BAUDRATE);
     }
-    ntn_upgrade_uart_flush();
+    upgrade_dma_rx_stop();
     rt_mutex_take(&_mutex_cmd, RT_WAITING_FOREVER);
     _cmd_recovery_required = RT_FALSE;
     _modem_sleeping = RT_FALSE;
@@ -1756,17 +1823,10 @@ void ntn_upgrade_uart_release(void)
 
 void ntn_upgrade_uart_flush(void)
 {
-    rt_uint8_t drain[64];
-    rt_base_t level = rt_hw_interrupt_disable();
-    _upgrade_wait_len = 0U;
-    rt_ringbuffer_reset(&_upgrade_ring);
-    _upgrade_rx_overrun = RT_FALSE;
-    rt_hw_interrupt_enable(level);
-    if (_ntn_dev != RT_NULL)
+    if (_upgrade_uart)
     {
-        while (rt_device_read(_ntn_dev, 0, drain, sizeof(drain)) > 0U) {}
+        upgrade_dma_rx_start();
     }
-    while (rt_sem_trytake(&_upgrade_rx) == RT_EOK) {}
 }
 
 rt_err_t ntn_upgrade_uart_set_baud(rt_uint32_t baud_rate)
@@ -1818,47 +1878,39 @@ rt_size_t ntn_upgrade_uart_read(void *data, rt_size_t len, rt_uint32_t timeout_m
     rt_tick_t start = rt_tick_get();
     rt_tick_t limit = rt_tick_from_millisecond(timeout_ms);
 
-    if (len == 0U || _ntn_dev == RT_NULL)
+    if (len == 0U || _ntn_dev == RT_NULL || !_upgrade_uart)
         return 0U;
 
     while (done < len)
     {
+        rt_uint32_t rem = DMA_GetTransCount(CM_DMA1, DMA_CH2);
+        rt_uint16_t head = (rem == 0U || rem > sizeof(_upgrade_buf))
+                               ? 0U
+                               : (rt_uint16_t)(sizeof(_upgrade_buf) - rem);
         rt_tick_t elapsed;
-        rt_base_t level = rt_hw_interrupt_disable();
+
         if (_upgrade_rx_overrun)
-        {
-            _upgrade_wait_len = 0U;
-            rt_hw_interrupt_enable(level);
             return 0U;
-        }
-        done += rt_ringbuffer_get(&_upgrade_ring, (rt_uint8_t *)data + done, len - done);
-        rt_hw_interrupt_enable(level);
 
-        if (done < len)
-            done += rt_device_read(_ntn_dev, 0, (rt_uint8_t *)data + done, len - done);
-        if (done >= len)
-            break;
-
-        while (rt_sem_trytake(&_upgrade_rx) == RT_EOK) {}
-        _upgrade_wait_len = len - done;
-        done += rt_device_read(_ntn_dev, 0, (rt_uint8_t *)data + done, len - done);
-        if (done >= len)
+        while (done < len && _upgrade_dma_tail != head)
         {
-            _upgrade_wait_len = 0U;
-            break;
+            rt_size_t avail = (head >= _upgrade_dma_tail)
+                                  ? (rt_size_t)(head - _upgrade_dma_tail)
+                                  : (sizeof(_upgrade_buf) - _upgrade_dma_tail);
+            rt_size_t chunk = avail > (len - done) ? (len - done) : avail;
+
+            memcpy((rt_uint8_t *)data + done, _upgrade_buf + _upgrade_dma_tail, chunk);
+            _upgrade_dma_tail = (rt_uint16_t)((_upgrade_dma_tail + chunk) % sizeof(_upgrade_buf));
+            done += chunk;
         }
-        _upgrade_wait_len = len - done;
+        if (done >= len)
+            break;
 
         elapsed = rt_tick_get() - start;
         if (elapsed >= limit)
             break;
-        if (rt_sem_take(&_upgrade_rx, limit - elapsed) != RT_EOK)
-        {
-            done += rt_device_read(_ntn_dev, 0, (rt_uint8_t *)data + done, len - done);
-            break;
-        }
+        rt_thread_mdelay(1U);
     }
-    _upgrade_wait_len = 0U;
     return done;
 }
 
