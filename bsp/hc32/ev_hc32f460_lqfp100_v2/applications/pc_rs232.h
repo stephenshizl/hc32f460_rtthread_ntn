@@ -69,6 +69,7 @@ rt_err_t pc_rs232_set_baudrate(rt_uint32_t baud_rate);
  */
 rt_uint32_t pc_rs232_get_baudrate(void);
 rt_bool_t pc_rs232_is_idle(rt_uint32_t quiet_ms);
+rt_bool_t pc_rs232_wait_tx_complete(rt_uint32_t timeout_ms);
 
 /**
  * @brief Enable or disable loopback echo test mode

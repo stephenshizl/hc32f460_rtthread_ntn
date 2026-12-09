@@ -26,6 +26,8 @@ enum nupg_type
     NUPG_ABORT = 0x08,
     NUPG_INSTALL = 0x09,
     NUPG_PROBE = 0x0a,
+    NUPG_SET_BAUD = 0x0b,
+    NUPG_REUSE_CACHE = 0x0c,
     NUPG_ACK = 0x80,
     NUPG_ERROR = 0x81
 };

@@ -470,6 +470,11 @@
               <FilePath>applications\ntn_upgrade_store.c</FilePath>
             </File>
             <File>
+              <FileName>ntn_upgrade_inflate.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>applications\ntn_upgrade_inflate.c</FilePath>
+            </File>
+            <File>
               <FileName>raw_uplink.c</FileName>
               <FileType>1</FileType>
               <FilePath>applications\raw_uplink.c</FilePath>

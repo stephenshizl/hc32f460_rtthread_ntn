@@ -226,6 +226,7 @@ rt_bool_t ntn_debug_lock_is_held(void);
 rt_err_t ntn_upgrade_uart_acquire(void);
 void ntn_upgrade_uart_release(void);
 void ntn_upgrade_uart_flush(void);
+rt_err_t ntn_upgrade_uart_set_baud(rt_uint32_t baud_rate);
 rt_size_t ntn_upgrade_uart_write(const void *data, rt_size_t len);
 rt_size_t ntn_upgrade_uart_read(void *data, rt_size_t len, rt_uint32_t timeout_ms);
 void ntn_set_raw_rx_handler(ntn_raw_rx_handler_t handler);

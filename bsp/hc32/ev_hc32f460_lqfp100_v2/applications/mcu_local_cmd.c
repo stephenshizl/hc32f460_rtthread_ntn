@@ -364,6 +364,11 @@ static rt_bool_t handle_baud(const char *cmd, char *out, rt_size_t out_size,
         cmd_error(out, out_size, 1);
         return RT_TRUE;
     }
+    if (ntn_upgrade_pc_active())
+    {
+        cmd_error(out, out_size, 6);
+        return RT_TRUE;
+    }
     level = rt_hw_interrupt_disable();
     if (s_baud_change_pending)
     {
@@ -1221,7 +1226,8 @@ rt_bool_t mcu_local_cmd_execute(const rt_uint8_t *line, rt_size_t line_len,
         const rt_size_t capacity = app_flash_ntn_stage_capacity();
 
         rt_snprintf(response, response_size,
-                    "\r\n+MCUNTNUPG:{\"target\":\"ST1000\",\"supported\":%s,\"wire\":3,"
+                    "\r\n+MCUNTNUPG:{\"target\":\"ST1000\",\"supported\":%s,\"wire\":4,"
+                    "\"max_baud\":230400,\"deflate\":true,\"window\":2,"
                     "\"storage_ready\":%s,\"cache_bytes\":%u,\"recovery\":%s}\r\nOK\r\n",
                     ntn_upgrade_available() ? "true" : "false",
                     capacity > 0U ? "true" : "false", (unsigned int)capacity,

@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-python flash_station.py "ntn-ota-l0.hex" --sha256 e47a2a733bd5a06be846efae207cb66ad11a25754022f3a90f4951943cd995e7 > "download-ALL.log" 2>&1
+python flash_station.py "ntn-ota-l0.hex" --sha256 7b42a4b3a39fed07f4b47de5d101991a5432dacac2ed6242a4a6cb9346d73e71 > "download-ALL.log" 2>&1
 set "result=%errorlevel%"
 type "download-ALL.log"
 exit /b %result%

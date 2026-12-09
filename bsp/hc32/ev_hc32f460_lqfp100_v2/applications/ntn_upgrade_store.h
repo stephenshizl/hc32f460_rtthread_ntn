@@ -16,6 +16,7 @@
 #define NTN_SELECT_BOOT       0x04U
 #define NTN_SELECT_NV         0x08U
 #define NTN_DYNAMIC_PROFILE   0x20U
+#define NTN_PROFILE_DEFLATE   0x40U
 #define NTN_COMPONENT_COUNT   4U
 #define NTN_VERSION_SIZE      32U
 #define NTN_MANIFEST_SIZE     (NTN_COMPONENT_COUNT * (4U + 32U) + NTN_VERSION_SIZE)
@@ -55,6 +56,7 @@ const struct ntn_stage_record *ntn_stage_current(void);
 rt_bool_t ntn_stage_save(enum ntn_stage_state state, rt_uint32_t profile,
                          rt_uint32_t table_crc, rt_uint32_t nv_crc, rt_uint32_t stamp);
 rt_bool_t ntn_stage_begin(rt_uint32_t profile, const struct ntn_stage_manifest *manifest);
+rt_bool_t ntn_stage_matches_manifest(rt_uint32_t profile, const struct ntn_stage_manifest *manifest);
 rt_bool_t ntn_stage_manifest_valid(rt_uint32_t profile, const struct ntn_stage_manifest *manifest);
 rt_uint32_t ntn_stage_image_size(const struct ntn_stage_record *record);
 rt_uint32_t ntn_stage_profile_mask(rt_uint32_t profile);

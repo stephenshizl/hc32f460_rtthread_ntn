@@ -10,6 +10,8 @@
 
 #include "pc_rs232.h"
 #include "param_manager.h"
+#include "ntn_upgrade.h"
+#include "board.h"
 #include <stdlib.h>
 #include "task_wdt.h"
 
@@ -96,21 +98,25 @@ static void rs232_rx_thread_entry(void *parameter)
 
         while (1)
         {
-            rt_uint8_t ch;
-            /* Read all currently available bytes from serial ringbuffer */
-            while (rt_device_read(_serial_dev, 0, &ch, 1) == 1)
+            rt_size_t n;
+            /* Drain all currently available bytes from serial ringbuffer in bulk */
+            while ((n = rt_device_read(_serial_dev, 0,
+                                       &_rx_frame_buf[frame_len],
+                                       sizeof(_rx_frame_buf) - frame_len)) > 0U)
             {
-                if (frame_len < sizeof(_rx_frame_buf))
-                {
-                    _rx_frame_buf[frame_len++] = ch;
-                }
-                else
+                frame_len += n;
+                if (frame_len == sizeof(_rx_frame_buf))
                 {
                     /* Deliver a full chunk and continue; upper layers assemble across callbacks. */
                     rs232_dispatch_chunk(frame_len);
                     frame_len = 0U;
-                    _rx_frame_buf[frame_len++] = ch;
                 }
+            }
+
+            /* Length-prefixed binary NUPG frames do not use 20 ms idle framing. */
+            if (ntn_upgrade_pc_active())
+            {
+                break;
             }
 
             /* Wait for next incoming byte with idle timeout (20ms) */
@@ -283,6 +289,34 @@ rt_bool_t pc_rs232_is_idle(rt_uint32_t quiet_ms)
 {
     return ((rt_tick_get() - _last_activity_tick) >=
             rt_tick_from_millisecond(quiet_ms)) ? RT_TRUE : RT_FALSE;
+}
+
+rt_bool_t pc_rs232_wait_tx_complete(rt_uint32_t timeout_ms)
+{
+    rt_tick_t start;
+    unsigned int spin;
+
+    if (!_inited || !_serial_dev)
+    {
+        return RT_FALSE;
+    }
+    for (spin = 0U; spin < 8000U; ++spin)
+    {
+        if (USART_GetStatus(CM_USART1, USART_FLAG_TX_CPLT) == SET)
+        {
+            return RT_TRUE;
+        }
+    }
+    start = rt_tick_get();
+    while (USART_GetStatus(CM_USART1, USART_FLAG_TX_CPLT) == RESET)
+    {
+        if ((rt_tick_get() - start) >= rt_tick_from_millisecond(timeout_ms))
+        {
+            return RT_FALSE;
+        }
+        rt_thread_mdelay(1);
+    }
+    return RT_TRUE;
 }
 
 void pc_rs232_set_loopback(rt_bool_t enable)

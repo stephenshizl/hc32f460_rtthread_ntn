@@ -20,7 +20,9 @@ static const char *const meta_names[] = {"ntn_meta_a", "ntn_meta_b"};
 static struct ntn_stage_record s_record;
 static rt_bool_t s_loaded;
 static unsigned int s_slot;
-static rt_uint8_t s_compare[NUPG_MAX_PAYLOAD];
+static rt_uint32_t s_erased_until;
+static rt_bool_t s_linear_erase;
+static rt_uint8_t s_compare[1024];
 static const rt_uint32_t legacy_sizes[NTN_COMPONENT_COUNT] = {
     NTN_CA034_E31_SIZE, NTN_CA034_DSP_SIZE, NTN_CA034_BOOT_SIZE, NTN_CA034_NV_SIZE
 };
@@ -199,7 +201,20 @@ rt_bool_t ntn_stage_begin(rt_uint32_t profile, const struct ntn_stage_manifest *
 {
     if (profile >= NTN_DYNAMIC_PROFILE && !ntn_stage_manifest_valid(profile, manifest))
         return RT_FALSE;
-    return save_record(NTN_STAGE_RECEIVING, profile, 0U, 0U, 0U, manifest);
+    if (!save_record(NTN_STAGE_RECEIVING, profile, 0U, 0U, 0U, manifest))
+        return RT_FALSE;
+    s_erased_until = 0U;
+    s_linear_erase = RT_TRUE;
+    return RT_TRUE;
+}
+
+rt_bool_t ntn_stage_matches_manifest(rt_uint32_t profile, const struct ntn_stage_manifest *manifest)
+{
+    if (!ntn_stage_load() || !manifest || !ntn_stage_manifest_valid(profile, manifest))
+        return RT_FALSE;
+    return (s_record.state == NTN_STAGE_READY || s_record.state == NTN_STAGE_COMPLETE) &&
+           s_record.profile == profile &&
+           memcmp(&s_record.manifest, manifest, sizeof(*manifest)) == 0;
 }
 
 rt_uint32_t ntn_stage_image_size(const struct ntn_stage_record *record)
@@ -221,24 +236,62 @@ rt_bool_t ntn_stage_read(rt_uint32_t offset, rt_uint8_t *data, rt_size_t length)
 rt_bool_t ntn_stage_receive(rt_uint32_t offset, const rt_uint8_t *data, rt_size_t length)
 {
     const struct fal_partition *part = app_flash_get_partition("ntn_fw_cache");
-    rt_size_t done = 0U;
 
-    if (!part || length > sizeof(s_compare) || offset > NTN_NV_BACKUP_OFFSET ||
+    if (!part || length == 0U || length > NTN_ROM_SECTOR || offset > NTN_NV_BACKUP_OFFSET ||
         length > NTN_NV_BACKUP_OFFSET - offset)
         return RT_FALSE;
-    while (done < length)
-    {
-        rt_uint32_t at = offset + done;
-        rt_size_t within = at % NTN_ROM_SECTOR;
-        rt_size_t size = NTN_ROM_SECTOR - within;
 
-        if (size > length - done) size = length - done;
-        if ((within == 0U && fal_partition_erase(part, at, NTN_ROM_SECTOR) != NTN_ROM_SECTOR) ||
-            fal_partition_write(part, at, data + done, size) != size)
+    if (s_linear_erase && offset <= s_erased_until)
+    {
+        rt_uint32_t target = offset + (rt_uint32_t)length;
+        while (s_erased_until < target)
+        {
+            rt_uint32_t abs_addr = (rt_uint32_t)part->offset + s_erased_until;
+            rt_uint32_t step = NTN_ROM_SECTOR;
+
+            if ((abs_addr % NTN_ROM_BLOCK_64K) == 0U &&
+                s_erased_until + NTN_ROM_BLOCK_64K <= NTN_NV_BACKUP_OFFSET)
+            {
+                step = NTN_ROM_BLOCK_64K;
+            }
+            if (fal_partition_erase(part, s_erased_until, step) != (int)step)
+                return RT_FALSE;
+            s_erased_until += step;
+        }
+        if (fal_partition_write(part, offset, data, length) != (int)length)
             return RT_FALSE;
-        done += size;
     }
-    return ntn_stage_read(offset, s_compare, length) && memcmp(s_compare, data, length) == 0;
+    else
+    {
+        rt_size_t done = 0U;
+        s_linear_erase = RT_FALSE;
+        while (done < length)
+        {
+            rt_uint32_t at = offset + (rt_uint32_t)done;
+            rt_size_t within = at % NTN_ROM_SECTOR;
+            rt_size_t size = NTN_ROM_SECTOR - within;
+
+            if (size > length - done) size = length - done;
+            if ((within == 0U && fal_partition_erase(part, at, NTN_ROM_SECTOR) != NTN_ROM_SECTOR) ||
+                fal_partition_write(part, at, data + done, size) != (int)size)
+                return RT_FALSE;
+            done += size;
+        }
+    }
+    {
+        rt_size_t verified = 0U;
+        while (verified < length)
+        {
+            rt_size_t chunk = length - verified;
+            if (chunk > sizeof(s_compare))
+                chunk = sizeof(s_compare);
+            if (!ntn_stage_read(offset + (rt_uint32_t)verified, s_compare, chunk) ||
+                memcmp(s_compare, data + verified, chunk) != 0)
+                return RT_FALSE;
+            verified += chunk;
+        }
+    }
+    return RT_TRUE;
 }
 
 static rt_bool_t check_nv_page(const rt_uint8_t *data)
@@ -334,10 +387,9 @@ rt_bool_t ntn_stage_check_image(const struct ntn_stage_record *record)
                     }
                     ntn_sha256_update(&hash, s_compare, count);
                     offset += count;
-                    if ((offset & 0x7fffU) == 0U)
+                    if ((offset & 0xffffU) == 0U)
                     {
                         task_wdt_heartbeat_by_name("ntnupg");
-                        rt_thread_mdelay(1U);
                     }
                 }
                 ntn_sha256_finish(&hash, digest);
@@ -354,10 +406,9 @@ rt_bool_t ntn_stage_check_image(const struct ntn_stage_record *record)
         if (!ntn_stage_read(offset, s_compare, count)) return RT_FALSE;
         ntn_sha256_update(&hash, s_compare, count);
         offset += count;
-        if ((offset & 0x7fffU) == 0U)
+        if ((offset & 0xffffU) == 0U)
         {
             task_wdt_heartbeat_by_name("ntnupg");
-            rt_thread_mdelay(1U);
         }
     }
     ntn_sha256_finish(&hash, digest);

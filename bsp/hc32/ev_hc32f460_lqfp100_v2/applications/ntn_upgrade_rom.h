@@ -4,12 +4,17 @@
 
 #include <rtthread.h>
 
-#define NTN_ROM_PAGE    256U
-#define NTN_ROM_SECTOR 4096U
+#define NTN_ROM_PAGE       256U
+#define NTN_ROM_SECTOR    4096U
+#define NTN_ROM_BLOCK_64K 65536U
 
 rt_bool_t ntn_rom_open(rt_bool_t unlock);
+rt_bool_t ntn_rom_set_baud(rt_uint32_t baud_rate);
 rt_bool_t ntn_rom_erase(rt_uint32_t address, rt_uint32_t sector_size);
 rt_bool_t ntn_rom_read(rt_uint32_t address, rt_uint8_t page[NTN_ROM_PAGE]);
+rt_bool_t ntn_rom_write_begin(rt_uint32_t address, rt_size_t total_length, rt_uint8_t *checksum);
+rt_bool_t ntn_rom_write_data(const rt_uint8_t *data, rt_size_t length, rt_uint8_t *checksum);
+rt_bool_t ntn_rom_write_end(rt_uint8_t checksum);
 rt_bool_t ntn_rom_write(rt_uint32_t address, const rt_uint8_t *data, rt_size_t length);
 rt_bool_t ntn_rom_write_page(rt_uint8_t opcode, rt_uint32_t address, const rt_uint8_t page[NTN_ROM_PAGE]);
 rt_bool_t ntn_rom_verify_boot(const char *expected_version);
