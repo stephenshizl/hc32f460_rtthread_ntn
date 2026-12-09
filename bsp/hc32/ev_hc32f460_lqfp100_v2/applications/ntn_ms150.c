@@ -134,7 +134,7 @@ static volatile rt_bool_t _upgrade_uart;
 static volatile rt_size_t _upgrade_wait_len;
 static rt_uint32_t _upgrade_baud = NTN_DEFAULT_BAUDRATE;
 static struct rt_ringbuffer _upgrade_ring;
-static rt_uint8_t _upgrade_buf[512] __attribute__((aligned(4)));
+static rt_uint8_t _upgrade_buf[1024] __attribute__((aligned(4)));
 static stc_dma_llp_descriptor_t _upgrade_dma_llp __attribute__((aligned(16)));
 static rt_uint16_t _upgrade_dma_tail;
 static struct rt_semaphore _upgrade_rx;
@@ -1872,25 +1872,61 @@ rt_size_t ntn_upgrade_uart_write(const void *data, rt_size_t len)
     return sent;
 }
 
+rt_bool_t ntn_upgrade_uart_overrun(void)
+{
+    return _upgrade_rx_overrun;
+}
+
 rt_size_t ntn_upgrade_uart_read(void *data, rt_size_t len, rt_uint32_t timeout_ms)
 {
     rt_size_t done = 0U;
     rt_tick_t start = rt_tick_get();
     rt_tick_t limit = rt_tick_from_millisecond(timeout_ms);
+    rt_tick_t last_rx_tick = start;
+    rt_bool_t rx_active = RT_FALSE;
 
     if (len == 0U || _ntn_dev == RT_NULL || !_upgrade_uart)
         return 0U;
 
     while (done < len)
     {
-        rt_uint32_t rem = DMA_GetTransCount(CM_DMA1, DMA_CH2);
-        rt_uint16_t head = (rem == 0U || rem > sizeof(_upgrade_buf))
-                               ? 0U
-                               : (rt_uint16_t)(sizeof(_upgrade_buf) - rem);
-        rt_tick_t elapsed;
+        rt_uint32_t rem;
+        rt_uint16_t head;
+        rt_bool_t tc;
+        rt_tick_t now, elapsed;
 
+        if (SET == USART_GetStatus(CM_USART3,
+                                   USART_FLAG_OVERRUN | USART_FLAG_FRAME_ERR | USART_FLAG_PARITY_ERR))
+        {
+            if (SET == USART_GetStatus(CM_USART3, USART_FLAG_RX_FULL))
+                (void)USART_ReadData(CM_USART3);
+            USART_ClearStatus(CM_USART3, USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN);
+            _upgrade_rx_overrun = RT_TRUE;
+            return 0U;
+        }
+
+        rem = DMA_GetTransCount(CM_DMA1, DMA_CH2);
+        head = (rem == 0U || rem > sizeof(_upgrade_buf))
+                   ? 0U
+                   : (rt_uint16_t)(sizeof(_upgrade_buf) - rem);
+        tc = (DMA_GetTransCompleteStatus(CM_DMA1, DMA_FLAG_TC_CH2) == SET);
+        now = rt_tick_get();
+
+        if (tc && (head >= _upgrade_dma_tail ||
+                   (rx_active && (now - last_rx_tick) >= rt_tick_from_millisecond(5U))))
+        {
+            DMA_ClearTransCompleteStatus(CM_DMA1, DMA_FLAG_TC_CH2);
+            _upgrade_rx_overrun = RT_TRUE;
+            return 0U;
+        }
         if (_upgrade_rx_overrun)
             return 0U;
+
+        if (head != _upgrade_dma_tail)
+        {
+            rx_active = RT_TRUE;
+            last_rx_tick = now;
+        }
 
         while (done < len && _upgrade_dma_tail != head)
         {
@@ -1901,12 +1937,14 @@ rt_size_t ntn_upgrade_uart_read(void *data, rt_size_t len, rt_uint32_t timeout_m
 
             memcpy((rt_uint8_t *)data + done, _upgrade_buf + _upgrade_dma_tail, chunk);
             _upgrade_dma_tail = (rt_uint16_t)((_upgrade_dma_tail + chunk) % sizeof(_upgrade_buf));
+            if (_upgrade_dma_tail == 0U)
+                DMA_ClearTransCompleteStatus(CM_DMA1, DMA_FLAG_TC_CH2);
             done += chunk;
         }
         if (done >= len)
             break;
 
-        elapsed = rt_tick_get() - start;
+        elapsed = now - start;
         if (elapsed >= limit)
             break;
         rt_thread_mdelay(1U);

@@ -7,6 +7,12 @@
 static rt_uint32_t s_rom_baud = 115200U;
 static rt_tick_t s_header_tick;
 static rt_bool_t s_gap_pending;
+static enum ntn_rom_status s_last_status = NTN_ROM_OK;
+
+enum ntn_rom_status ntn_rom_last_status(void)
+{
+    return s_last_status;
+}
 
 static rt_uint8_t rom_xor(rt_uint8_t value, const rt_uint8_t *data, rt_size_t length)
 {
@@ -25,13 +31,37 @@ static void rom_put_be32(rt_uint8_t *p, rt_uint32_t value)
 
 static rt_bool_t rom_send(const rt_uint8_t *data, rt_size_t length)
 {
-    return ntn_upgrade_uart_write(data, length) == length;
+    if (ntn_upgrade_uart_write(data, length) != length)
+    {
+        s_last_status = NTN_ROM_ERR_UART;
+        return RT_FALSE;
+    }
+    s_last_status = NTN_ROM_OK;
+    return RT_TRUE;
 }
 
 static rt_bool_t rom_ack(rt_uint32_t timeout_ms)
 {
     rt_uint8_t reply;
-    return ntn_upgrade_uart_read(&reply, 1U, timeout_ms) == 1U && reply == 0x06U;
+    rt_size_t got = ntn_upgrade_uart_read(&reply, 1U, timeout_ms);
+
+    if (ntn_upgrade_uart_overrun())
+    {
+        s_last_status = NTN_ROM_ERR_UART;
+        return RT_FALSE;
+    }
+    if (got != 1U)
+    {
+        s_last_status = NTN_ROM_ERR_TIMEOUT;
+        return RT_FALSE;
+    }
+    if (reply != 0x06U)
+    {
+        s_last_status = NTN_ROM_ERR_PROTO;
+        return RT_FALSE;
+    }
+    s_last_status = NTN_ROM_OK;
+    return RT_TRUE;
 }
 
 static rt_bool_t rom_unlock(const rt_uint8_t command[10], const char echo[24])
@@ -135,13 +165,30 @@ rt_bool_t ntn_rom_erase(rt_uint32_t address, rt_uint32_t sector_size)
 rt_bool_t ntn_rom_read(rt_uint32_t address, rt_uint8_t page[NTN_ROM_PAGE])
 {
     rt_uint8_t frame[6] = {0xebU};
+    rt_size_t got;
 
     if (address % NTN_ROM_PAGE != 0U)
+    {
+        s_last_status = NTN_ROM_ERR_PROTO;
         return RT_FALSE;
+    }
     rom_put_be32(frame + 1, address);
     frame[5] = rom_xor(0xffU, frame, 5U);
-    return rom_send(frame, sizeof(frame)) &&
-           ntn_upgrade_uart_read(page, NTN_ROM_PAGE, 80U) == NTN_ROM_PAGE;
+    if (!rom_send(frame, sizeof(frame)))
+        return RT_FALSE;
+    got = ntn_upgrade_uart_read(page, NTN_ROM_PAGE, 80U);
+    if (ntn_upgrade_uart_overrun())
+    {
+        s_last_status = NTN_ROM_ERR_UART;
+        return RT_FALSE;
+    }
+    if (got != NTN_ROM_PAGE)
+    {
+        s_last_status = NTN_ROM_ERR_TIMEOUT;
+        return RT_FALSE;
+    }
+    s_last_status = NTN_ROM_OK;
+    return RT_TRUE;
 }
 
 rt_bool_t ntn_rom_write_begin(rt_uint32_t address, rt_size_t total_length, rt_uint8_t *checksum)

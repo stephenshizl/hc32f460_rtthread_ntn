@@ -56,6 +56,7 @@ const struct ntn_stage_record *ntn_stage_current(void);
 rt_bool_t ntn_stage_save(enum ntn_stage_state state, rt_uint32_t profile,
                          rt_uint32_t table_crc, rt_uint32_t nv_crc, rt_uint32_t stamp);
 rt_bool_t ntn_stage_begin(rt_uint32_t profile, const struct ntn_stage_manifest *manifest);
+rt_bool_t ntn_stage_invalidate(void);
 rt_bool_t ntn_stage_matches_manifest(rt_uint32_t profile, const struct ntn_stage_manifest *manifest);
 rt_bool_t ntn_stage_manifest_valid(rt_uint32_t profile, const struct ntn_stage_manifest *manifest);
 rt_uint32_t ntn_stage_image_size(const struct ntn_stage_record *record);
@@ -66,6 +67,7 @@ rt_uint32_t ntn_stage_component_offset(const struct ntn_stage_record *record, un
 rt_bool_t ntn_stage_receive(rt_uint32_t offset, const rt_uint8_t *data, rt_size_t length);
 rt_bool_t ntn_stage_read(rt_uint32_t offset, rt_uint8_t *data, rt_size_t length);
 rt_bool_t ntn_stage_check_image(const struct ntn_stage_record *record);
+rt_bool_t ntn_stage_check_image_ex(const struct ntn_stage_record *record, rt_bool_t *io_err);
 rt_bool_t ntn_stage_backup(rt_bool_t table, rt_uint32_t offset, const rt_uint8_t *data);
 rt_bool_t ntn_stage_read_backup(rt_bool_t table, rt_uint32_t offset, rt_uint8_t *data);
 

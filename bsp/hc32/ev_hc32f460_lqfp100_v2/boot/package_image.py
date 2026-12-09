@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -114,9 +115,16 @@ def main():
     flash.write_hex_file(str(GEN / "ntn-ota-l0.hex"))
     factory = GEN / "factory.signed.bin"
     factory.write_bytes(compact.read_bytes())
+    build_id = ""
+    build_id_path = GEN / "ota_build_id.h"
+    if build_id_path.exists():
+        raw_bytes = re.findall(r"0x([0-9a-fA-F]{2})", build_id_path.read_text(encoding="ascii"))
+        if len(raw_bytes) == 16:
+            build_id = "".join(raw_bytes).lower()
     manifest = {
         "layout": layout_int("NTN_OTA_LAYOUT_ID"),
         "app_version": args.version,
+        "build_id": build_id,
         "public_key_sha256": hashlib.sha256(der).hexdigest(),
         "icg": icg.hex(),
         "onchip": [

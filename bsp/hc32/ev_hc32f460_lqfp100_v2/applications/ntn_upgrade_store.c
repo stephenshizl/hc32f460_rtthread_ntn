@@ -108,12 +108,15 @@ static rt_bool_t erased(const void *data, rt_size_t length)
 
 static rt_bool_t meta_valid(const struct ntn_stage_record *record)
 {
-    return record->magic == META_MAGIC && record->commit == META_COMMIT &&
-           record->generation != 0U && ntn_stage_profile_mask(record->profile) != 0U &&
+    if (record->magic != META_MAGIC || record->commit != META_COMMIT || record->generation == 0U ||
+        nupg_crc32((const rt_uint8_t *)record, offsetof(struct ntn_stage_record, crc)) != record->crc)
+        return RT_FALSE;
+    if (record->state == NTN_STAGE_IDLE)
+        return record->profile == 0U;
+    return ntn_stage_profile_mask(record->profile) != 0U &&
            (record->profile < NTN_DYNAMIC_PROFILE ||
             ntn_stage_manifest_valid(record->profile, &record->manifest)) &&
-           record->state >= NTN_STAGE_RECEIVING && record->state <= NTN_STAGE_COMPLETE &&
-           nupg_crc32((const rt_uint8_t *)record, offsetof(struct ntn_stage_record, crc)) == record->crc;
+           record->state >= NTN_STAGE_RECEIVING && record->state <= NTN_STAGE_COMPLETE;
 }
 
 rt_bool_t ntn_stage_load(void)
@@ -206,6 +209,11 @@ rt_bool_t ntn_stage_begin(rt_uint32_t profile, const struct ntn_stage_manifest *
     s_erased_until = 0U;
     s_linear_erase = RT_TRUE;
     return RT_TRUE;
+}
+
+rt_bool_t ntn_stage_invalidate(void)
+{
+    return save_record(NTN_STAGE_IDLE, 0U, 0U, 0U, 0U, RT_NULL);
 }
 
 rt_bool_t ntn_stage_matches_manifest(rt_uint32_t profile, const struct ntn_stage_manifest *manifest)
@@ -310,6 +318,11 @@ static rt_bool_t check_nv_page(const rt_uint8_t *data)
 
 rt_bool_t ntn_stage_check_image(const struct ntn_stage_record *record)
 {
+    return ntn_stage_check_image_ex(record, RT_NULL);
+}
+
+rt_bool_t ntn_stage_check_image_ex(const struct ntn_stage_record *record, rt_bool_t *io_err)
+{
     static const rt_uint8_t hashes[2][32] = {
         {0x83,0xbc,0x87,0x2f,0x82,0xa0,0x64,0xae,0xde,0x61,0x58,0x3a,0x85,0xb9,0x16,0x47,
          0x54,0x6b,0xa0,0xaf,0xe1,0xb2,0xde,0x49,0x0c,0x43,0x5d,0x84,0xaa,0x3c,0xb6,0xc1},
@@ -332,6 +345,8 @@ rt_bool_t ntn_stage_check_image(const struct ntn_stage_record *record)
     rt_uint32_t size = ntn_stage_image_size(record);
     rt_uint32_t offset, i;
 
+    if (io_err)
+        *io_err = RT_FALSE;
     if (size == 0U || (profile >= NTN_DYNAMIC_PROFILE &&
         !ntn_stage_manifest_valid(profile, &record->manifest)))
         return RT_FALSE;
@@ -358,7 +373,11 @@ rt_bool_t ntn_stage_check_image(const struct ntn_stage_record *record)
                 {
                     rt_size_t count = component_size - offset;
                     if (count > sizeof(s_compare)) count = sizeof(s_compare);
-                    if (!ntn_stage_read(base + offset, s_compare, count)) return RT_FALSE;
+                    if (!ntn_stage_read(base + offset, s_compare, count))
+                    {
+                        if (io_err) *io_err = RT_TRUE;
+                        return RT_FALSE;
+                    }
                     if (profile >= NTN_DYNAMIC_PROFILE && offset == 0U)
                     {
                         if (i == 1U && (count < 4U || memcmp(s_compare, "DSP0", 4U) != 0))
@@ -403,7 +422,11 @@ rt_bool_t ntn_stage_check_image(const struct ntn_stage_record *record)
     {
         rt_size_t count = size - offset;
         if (count > sizeof(s_compare)) count = sizeof(s_compare);
-        if (!ntn_stage_read(offset, s_compare, count)) return RT_FALSE;
+        if (!ntn_stage_read(offset, s_compare, count))
+        {
+            if (io_err) *io_err = RT_TRUE;
+            return RT_FALSE;
+        }
         ntn_sha256_update(&hash, s_compare, count);
         offset += count;
         if ((offset & 0xffffU) == 0U)

@@ -21,7 +21,7 @@ enum upgrade_phase { PHASE_IDLE, PHASE_PROBE, PHASE_CACHE, PHASE_E31, PHASE_DSP,
                      PHASE_BOOT, PHASE_NV, PHASE_TABLE, PHASE_START };
 enum upgrade_error { UPG_OK, UPG_REQUEST, UPG_BUSY, UPG_STORAGE, UPG_IMAGE, UPG_UART,
                      UPG_ROM, UPG_LAYOUT, UPG_READ, UPG_ERASE, UPG_WRITE, UPG_COMPARE,
-                     UPG_START, UPG_BACKUP, UPG_VERSION };
+                     UPG_START, UPG_BACKUP, UPG_VERSION, UPG_NOMEM };
 
 #define E31_ADDRESS     0x028000U
 #define DSP_ADDRESS     0x3a8000U
@@ -216,13 +216,14 @@ static enum upgrade_error preflight(rt_bool_t require_live_table)
     return UPG_OK;
 }
 
-static enum upgrade_error open_rom_auto_baud(rt_bool_t unlock, rt_bool_t require_live_table)
+static enum upgrade_error open_rom_auto_baud_from(rt_bool_t unlock, rt_bool_t require_live_table,
+                                                 rt_size_t start_tier, rt_size_t *out_tier)
 {
     static const rt_uint32_t tiers[] = { 1500000U, 921600U, 460800U, 230400U, 115200U };
     enum upgrade_error last_err = UPG_ROM;
     rt_size_t i;
 
-    for (i = 0U; i < sizeof(tiers) / sizeof(tiers[0]); ++i)
+    for (i = start_tier; i < sizeof(tiers) / sizeof(tiers[0]); ++i)
     {
         beat();
         if (!ntn_rom_open(unlock))
@@ -237,11 +238,19 @@ static enum upgrade_error open_rom_auto_baud(rt_bool_t unlock, rt_bool_t require
         }
         last_err = preflight(require_live_table);
         if (last_err == UPG_OK)
+        {
+            if (out_tier) *out_tier = i;
             return UPG_OK;
+        }
         if (require_live_table && tiers[i] == 115200U && last_err == UPG_LAYOUT)
             return UPG_LAYOUT;
     }
     return last_err;
+}
+
+static enum upgrade_error open_rom_auto_baud(rt_bool_t unlock, rt_bool_t require_live_table)
+{
+    return open_rom_auto_baud_from(unlock, require_live_table, 0U, RT_NULL);
 }
 
 static rt_uint32_t mix_backup_crc(rt_uint32_t crc, const rt_uint8_t *data)
@@ -320,6 +329,7 @@ static enum upgrade_error verify_or_repair_sector(rt_uint32_t sec_addr,
                                                   rt_bool_t force_rewrite)
 {
     unsigned int repair;
+    enum upgrade_error last_err = UPG_COMPARE;
 
     for (repair = 0U; repair < 3U; ++repair)
     {
@@ -334,7 +344,11 @@ static enum upgrade_error verify_or_repair_sector(rt_uint32_t sec_addr,
             if (!ntn_rom_erase(sec_addr, NTN_ROM_SECTOR)) return UPG_ERASE;
             if (!ntn_rom_write(sec_addr, expected, NTN_ROM_SECTOR))
             {
+                enum ntn_rom_status st = ntn_rom_last_status();
+                last_err = (st == NTN_ROM_ERR_UART || st == NTN_ROM_ERR_TIMEOUT) ? UPG_WRITE : UPG_COMPARE;
                 force_rewrite = RT_FALSE;
+                if (last_err == UPG_WRITE)
+                    return UPG_WRITE;
                 continue;
             }
             matched = RT_TRUE;
@@ -345,21 +359,27 @@ static enum upgrade_error verify_or_repair_sector(rt_uint32_t sec_addr,
         {
             unsigned int rd_try;
             rt_bool_t page_ok = RT_FALSE;
+            enum upgrade_error page_err = UPG_READ;
 
             for (rd_try = 0U; rd_try < 2U; ++rd_try)
             {
                 if (rd_try > 0U)
                     ntn_upgrade_uart_flush();
                 if (!ntn_rom_read(sec_addr + (rt_uint32_t)page_off, s_page))
+                {
+                    page_err = UPG_READ;
                     continue;
+                }
                 if (memcmp(s_page, expected + page_off, NTN_ROM_PAGE) == 0)
                 {
                     page_ok = RT_TRUE;
                     break;
                 }
+                page_err = UPG_COMPARE;
             }
             if (!page_ok)
             {
+                last_err = page_err;
                 matched = RT_FALSE;
                 break;
             }
@@ -368,7 +388,7 @@ static enum upgrade_error verify_or_repair_sector(rt_uint32_t sec_addr,
         if (matched)
             return UPG_OK;
     }
-    return UPG_COMPARE;
+    return last_err;
 }
 
 static enum upgrade_error verify_erased_page(rt_uint32_t page_addr)
@@ -500,7 +520,7 @@ static enum upgrade_error install(struct ntn_stage_record record)
         (mask & (NTN_SELECT_E31 | NTN_SELECT_DSP)) != (NTN_SELECT_E31 | NTN_SELECT_DSP) :
         record.profile > 1U;
     unsigned int i;
-
+    rt_size_t tier_idx = 0U;
     rt_bool_t resuming = pending(record.state);
 
     s_phase = PHASE_PROBE;
@@ -508,37 +528,51 @@ static enum upgrade_error install(struct ntn_stage_record record)
         return dynamic ? UPG_VERSION : UPG_START;
     if (resuming && !load_backups(&record))
         return UPG_BACKUP;
-    result = open_rom_auto_baud(RT_TRUE, !resuming);
+    result = open_rom_auto_baud_from(RT_TRUE, !resuming, 0U, &tier_idx);
     if (result != UPG_OK)
         return result;
     if (!resuming && !backup_before_install(&record))
         return UPG_BACKUP;
 
-    if (!save_phase(NTN_STAGE_INSTALLING, &record)) return UPG_STORAGE;
-    for (i = 0U; i < sizeof(addresses) / sizeof(addresses[0]); ++i)
+    for (;;)
     {
-        rt_uint32_t size, erase_size;
+        s_progress = 0U;
+        if (!save_phase(NTN_STAGE_INSTALLING, &record)) return UPG_STORAGE;
+        result = UPG_OK;
+        for (i = 0U; i < sizeof(addresses) / sizeof(addresses[0]); ++i)
+        {
+            rt_uint32_t size, erase_size;
 
-        if (!(mask & (1U << i)))
-            continue;
-        size = ntn_stage_component_size(&record, i);
-        erase_size = i == 1U ? NTN_DSP_PART_SIZE :
-            (size + NTN_ROM_SECTOR - 1U) & ~(NTN_ROM_SECTOR - 1U);
-        s_phase = phases[i];
-        result = program_image(addresses[i], ntn_stage_component_offset(&record, i), size, erase_size);
-        if (result != UPG_OK) return result;
+            if (!(mask & (1U << i)))
+                continue;
+            size = ntn_stage_component_size(&record, i);
+            erase_size = i == 1U ? NTN_DSP_PART_SIZE :
+                (size + NTN_ROM_SECTOR - 1U) & ~(NTN_ROM_SECTOR - 1U);
+            s_phase = phases[i];
+            result = program_image(addresses[i], ntn_stage_component_offset(&record, i), size, erase_size);
+            if (result != UPG_OK) break;
+        }
+        if (result == UPG_OK && (mask & NTN_SELECT_NV))
+        {
+            s_phase = PHASE_NV;
+            result = program_nv(ntn_stage_component_offset(&record, 3U));
+        }
+        if (result == UPG_OK)
+        {
+            s_phase = PHASE_TABLE;
+            if (!save_phase(NTN_STAGE_TABLE, &record)) return UPG_STORAGE;
+            result = program_table(record.stamp);
+        }
+        if (result == UPG_OK)
+            break;
+        if ((result != UPG_READ && result != UPG_WRITE && result != UPG_ERASE) ||
+            tier_idx + 1U >= 5U)
+            return result;
+        s_phase = PHASE_PROBE;
+        result = open_rom_auto_baud_from(RT_TRUE, RT_FALSE, tier_idx + 1U, &tier_idx);
+        if (result != UPG_OK)
+            return result;
     }
-    if (mask & NTN_SELECT_NV)
-    {
-        s_phase = PHASE_NV;
-        result = program_nv(ntn_stage_component_offset(&record, 3U));
-        if (result != UPG_OK) return result;
-    }
-
-    s_phase = PHASE_TABLE;
-    if (!save_phase(NTN_STAGE_TABLE, &record)) return UPG_STORAGE;
-    result = program_table(record.stamp);
-    if (result != UPG_OK) return result;
     s_phase = PHASE_START;
     if (!save_phase(NTN_STAGE_VERIFYING, &record)) return UPG_STORAGE;
     if (!ntn_rom_verify_boot(version)) return UPG_START;
@@ -552,9 +586,19 @@ static enum upgrade_error run_job(enum upgrade_job job)
 
     if (job != JOB_PROBE)
     {
+        rt_bool_t io_err = RT_FALSE;
+
+        if (!power_ok())
+            return UPG_STORAGE;
         s_phase = PHASE_CACHE;
-        if (!ntn_stage_check_image(&record))
+        if (!ntn_stage_check_image_ex(&record, &io_err))
+        {
+            if (io_err)
+                return UPG_STORAGE;
+            if (record.state == NTN_STAGE_READY || record.state == NTN_STAGE_COMPLETE)
+                (void)ntn_stage_invalidate();
             return UPG_IMAGE;
+        }
         if (job == JOB_HASH)
         {
             s_progress = ntn_stage_image_size(&record);
@@ -785,7 +829,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame)
         {
             s_win_hi = (rt_uint8_t *)rt_malloc(NTN_INFLATE_HALF_WIN);
             if (s_win_hi == RT_NULL)
-                return UPG_STORAGE;
+                return UPG_NOMEM;
         }
         if (!power_ok() || !ntn_stage_begin(stored_profile, image))
         {

@@ -8,6 +8,15 @@
 #define NTN_ROM_SECTOR    4096U
 #define NTN_ROM_BLOCK_64K 65536U
 
+enum ntn_rom_status
+{
+    NTN_ROM_OK = 0,
+    NTN_ROM_ERR_UART = 1,
+    NTN_ROM_ERR_TIMEOUT = 2,
+    NTN_ROM_ERR_PROTO = 3
+};
+
+enum ntn_rom_status ntn_rom_last_status(void);
 rt_bool_t ntn_rom_open(rt_bool_t unlock);
 rt_bool_t ntn_rom_set_baud(rt_uint32_t baud_rate);
 rt_bool_t ntn_rom_erase(rt_uint32_t address, rt_uint32_t sector_size);
