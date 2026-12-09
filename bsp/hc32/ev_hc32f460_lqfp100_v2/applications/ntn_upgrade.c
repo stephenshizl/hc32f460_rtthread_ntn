@@ -55,6 +55,7 @@ static rt_uint8_t s_work_pool[NTN_INFLATE_HALF_WIN];
 static rt_uint8_t *s_win_hi;
 static struct ntn_inflate s_inflate;
 static rt_uint8_t s_page[NTN_ROM_PAGE];
+static rt_uint8_t s_first_page[NTN_ROM_PAGE];
 
 static volatile rt_bool_t s_pc_open;
 static rt_bool_t s_receiving, s_receiving_deflate;
@@ -309,89 +310,14 @@ static rt_bool_t save_phase(enum ntn_stage_state phase, const struct ntn_stage_r
                                          record->nv_crc, record->stamp);
 }
 
-static enum upgrade_error erase_range(rt_uint32_t address, rt_uint32_t length)
-{
-    while (length != 0U)
-    {
-        rt_uint32_t step = (address % NTN_ROM_BLOCK_64K == 0U && length >= NTN_ROM_BLOCK_64K) ?
-                           NTN_ROM_BLOCK_64K : NTN_ROM_SECTOR;
-        if (!power_ok()) return UPG_STORAGE;
-        if (!ntn_rom_erase(address, step)) return UPG_ERASE;
-        address += step;
-        length -= step;
-        beat();
-    }
-    return UPG_OK;
-}
-
-static enum upgrade_error verify_or_repair_sector(rt_uint32_t sec_addr,
-                                                  const rt_uint8_t expected[NTN_ROM_SECTOR],
-                                                  rt_bool_t force_rewrite)
-{
-    unsigned int repair;
-    enum upgrade_error last_err = UPG_COMPARE;
-
-    for (repair = 0U; repair < 3U; ++repair)
-    {
-        rt_size_t page_off;
-        rt_bool_t matched = !force_rewrite;
-
-        if (force_rewrite || repair > 0U)
-        {
-            beat();
-            ntn_upgrade_uart_flush();
-            if (!power_ok()) return UPG_STORAGE;
-            if (!ntn_rom_erase(sec_addr, NTN_ROM_SECTOR)) return UPG_ERASE;
-            if (!ntn_rom_write(sec_addr, expected, NTN_ROM_SECTOR))
-                return UPG_WRITE;
-            matched = RT_TRUE;
-            force_rewrite = RT_FALSE;
-        }
-
-        for (page_off = 0U; page_off < NTN_ROM_SECTOR; page_off += NTN_ROM_PAGE)
-        {
-            unsigned int rd_try;
-            rt_bool_t page_ok = RT_FALSE;
-            enum upgrade_error page_err = UPG_READ;
-
-            for (rd_try = 0U; rd_try < 2U; ++rd_try)
-            {
-                if (rd_try > 0U)
-                    ntn_upgrade_uart_flush();
-                if (!ntn_rom_read(sec_addr + (rt_uint32_t)page_off, s_page))
-                {
-                    page_err = UPG_READ;
-                    continue;
-                }
-                if (memcmp(s_page, expected + page_off, NTN_ROM_PAGE) == 0)
-                {
-                    page_ok = RT_TRUE;
-                    break;
-                }
-                page_err = UPG_COMPARE;
-            }
-            if (!page_ok)
-            {
-                if (page_err == UPG_READ)
-                    return UPG_READ;
-                last_err = page_err;
-                matched = RT_FALSE;
-                break;
-            }
-        }
-        beat();
-        if (matched)
-            return UPG_OK;
-    }
-    return last_err;
-}
+#include "ntn_upgrade_sector.inc"
 
 static enum upgrade_error verify_erased_page(rt_uint32_t page_addr)
 {
     rt_size_t i;
 
-    if (!read_page_retry(page_addr, s_page))
-        return UPG_READ;
+    if (!ntn_rom_read(page_addr, s_page))
+        return rom_fail_error(UPG_READ);
     for (i = 0U; i < NTN_ROM_PAGE; ++i)
     {
         if (s_page[i] != 0xffU)
@@ -430,7 +356,7 @@ static enum upgrade_error program_image(rt_uint32_t address, rt_uint32_t cache,
         burst_ok = ntn_rom_write(address + offset, s_block, chunk_data);
         beat();
         if (!burst_ok)
-            return UPG_WRITE;
+            return rom_fail_error(UPG_WRITE);
 
         for (sec = 0U; sec < chunk_span; sec += NTN_ROM_SECTOR)
         {
@@ -470,13 +396,13 @@ static enum upgrade_error program_nv(rt_uint32_t cache)
     for (copy = 0U; copy <= 0x2000U; copy += 0x2000U)
         for (offset = 0U; offset < NTN_CA034_NV_SIZE; offset += NTN_ROM_PAGE)
             if (!ntn_rom_write_page(0x02U, NV_ADDRESS + (rt_uint32_t)(copy + offset), s_block + offset))
-                return UPG_WRITE;
+                return rom_fail_error(UPG_WRITE);
     memset(s_block + NTN_CA034_NV_SIZE, 0xff, NTN_ROM_PAGE);
     for (offset = 0U; offset < NTN_NV_BACKUP_SIZE; offset += NTN_ROM_PAGE)
     {
         rt_size_t within = offset % 0x2000U;
         const rt_uint8_t *expected = s_block + (within < NTN_CA034_NV_SIZE ? within : NTN_CA034_NV_SIZE);
-        if (!read_page_retry(NV_ADDRESS + (rt_uint32_t)offset, s_page)) return UPG_READ;
+        if (!ntn_rom_read(NV_ADDRESS + (rt_uint32_t)offset, s_page)) return rom_fail_error(UPG_READ);
         if (memcmp(s_page, expected, NTN_ROM_PAGE) != 0) return UPG_COMPARE;
         beat();
     }
@@ -497,8 +423,8 @@ static enum upgrade_error program_table(rt_uint32_t stamp)
         rt_size_t i;
         for (i = 0U; i < NTN_ROM_PAGE && s_table[offset + i] == 0xffU; ++i) {}
         if (i != NTN_ROM_PAGE && !ntn_rom_write_page(0x32U, (rt_uint32_t)offset, s_table + offset))
-            return UPG_WRITE;
-        if (!read_page_retry((rt_uint32_t)offset, s_page)) return UPG_READ;
+            return rom_fail_error(UPG_WRITE);
+        if (!ntn_rom_read((rt_uint32_t)offset, s_page)) return rom_fail_error(UPG_READ);
         if (memcmp(s_page, s_table + offset, NTN_ROM_PAGE) != 0) return UPG_COMPARE;
         beat();
     }

@@ -6,6 +6,7 @@ import sys
 import tempfile
 
 BSP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+APP_DIR = os.path.join(BSP_DIR, "applications")
 TEST_C = os.path.join(BSP_DIR, "tests", "test_ntn_dma_ring.c")
 
 
@@ -13,7 +14,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmpdir:
         exe = os.path.join(tmpdir, "test_ntn_dma_ring.exe")
         compile_res = subprocess.run(
-            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", TEST_C, "-o", exe],
+            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{APP_DIR}", TEST_C, "-o", exe],
             capture_output=True, text=True
         )
         if compile_res.returncode != 0:
