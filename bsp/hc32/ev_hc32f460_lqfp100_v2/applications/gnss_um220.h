@@ -143,6 +143,11 @@ rt_err_t gnss_configure_all(void);
 rt_bool_t gnss_is_configured(void);
 
 /**
+ * @brief Control GNSS/RNSS power rail with state invalidation and config recovery
+ */
+rt_err_t gnss_power_set(rt_bool_t on);
+
+/**
  * @brief Set GNSS baudrate dynamically
  */
 rt_err_t gnss_set_baudrate(rt_uint32_t baud_rate);

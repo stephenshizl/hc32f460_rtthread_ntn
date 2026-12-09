@@ -36,6 +36,24 @@ const struct fal_partition *app_flash_get_partition(const char *part_name);
 /* Bytes available for NTN staging, or zero if NOR geometry or layout is invalid. */
 rt_size_t app_flash_ntn_stage_capacity(void);
 
+typedef struct
+{
+    rt_bool_t sfud_ready;
+    rt_bool_t fal_ready;
+    rt_bool_t size_known;
+    char chip_name[32];
+    rt_uint8_t mf_id;
+    rt_uint8_t type_id;
+    rt_uint8_t cap_id;
+    rt_uint32_t size_bytes;
+    rt_uint32_t sector_bytes;
+} app_flash_info_t;
+
+/**
+ * @brief Query external NOR Flash chip model, JEDEC ID, capacity, and FAL readiness
+ */
+void app_flash_get_info(app_flash_info_t *info);
+
 #ifdef __cplusplus
 }
 #endif

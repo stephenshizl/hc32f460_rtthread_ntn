@@ -34,6 +34,8 @@
 
 static rt_bool_t s_flash_init_ok = RT_FALSE;
 static rt_size_t s_ntn_stage_capacity;
+static rt_bool_t s_jedec_valid = RT_FALSE;
+static rt_uint8_t s_jedec_id[3];
 
 #define NTN_STAGE_EXPECTED(name, offset, size) { name, offset, size },
 static const struct
@@ -73,6 +75,14 @@ static rt_err_t flash_check_jedec_id(void)
         LOG_E("QSPI JEDEC ID transfer failed");
         return -RT_EIO;
     }
+    if (!(id[0] == 0x00U && id[1] == 0x00U && id[2] == 0x00U) &&
+        !(id[0] == 0xFFU && id[1] == 0xFFU && id[2] == 0xFFU))
+    {
+        s_jedec_id[0] = id[0];
+        s_jedec_id[1] = id[1];
+        s_jedec_id[2] = id[2];
+        s_jedec_valid = RT_TRUE;
+    }
     LOG_I("Flash JEDEC ID: %02X %02X %02X (expected BY25Q64ES: 68 40 17)",
           id[0], id[1], id[2]);
     if (id[0] != 0x68 || id[1] != 0x40 || id[2] != 0x17)
@@ -95,6 +105,54 @@ const struct fal_partition *app_flash_get_partition(const char *part_name)
 rt_size_t app_flash_ntn_stage_capacity(void)
 {
     return s_flash_init_ok ? s_ntn_stage_capacity : 0U;
+}
+
+void app_flash_get_info(app_flash_info_t *info)
+{
+    sfud_flash_t sfud_dev;
+
+    if (info == RT_NULL)
+    {
+        return;
+    }
+    rt_memset(info, 0, sizeof(*info));
+    info->fal_ready = s_flash_init_ok;
+
+    sfud_dev = rt_device_find(FAL_USING_NOR_FLASH_DEV_NAME) != RT_NULL ?
+               rt_sfud_flash_find_by_dev_name(FAL_USING_NOR_FLASH_DEV_NAME) : RT_NULL;
+    if (sfud_dev != RT_NULL)
+    {
+        info->sfud_ready = RT_TRUE;
+        info->size_known = (sfud_dev->chip.capacity > 0U) ? RT_TRUE : RT_FALSE;
+        info->mf_id = sfud_dev->chip.mf_id;
+        info->type_id = sfud_dev->chip.type_id;
+        info->cap_id = sfud_dev->chip.capacity_id;
+        info->size_bytes = sfud_dev->chip.capacity;
+        info->sector_bytes = sfud_dev->chip.erase_gran;
+        if (sfud_dev->chip.name != RT_NULL && sfud_dev->chip.name[0] != '\0')
+        {
+            rt_strncpy(info->chip_name, sfud_dev->chip.name, sizeof(info->chip_name) - 1U);
+        }
+        else if (info->mf_id == 0x68U && info->type_id == 0x40U && info->cap_id == 0x17U)
+        {
+            rt_strncpy(info->chip_name, "BY25Q64ES", sizeof(info->chip_name) - 1U);
+        }
+        else
+        {
+            rt_strncpy(info->chip_name, "UNKNOWN", sizeof(info->chip_name) - 1U);
+        }
+        info->chip_name[sizeof(info->chip_name) - 1U] = '\0';
+        return;
+    }
+
+    if (s_jedec_valid)
+    {
+        info->mf_id = s_jedec_id[0];
+        info->type_id = s_jedec_id[1];
+        info->cap_id = s_jedec_id[2];
+        rt_strncpy(info->chip_name, "UNKNOWN", sizeof(info->chip_name) - 1U);
+        info->chip_name[sizeof(info->chip_name) - 1U] = '\0';
+    }
 }
 
 static rt_bool_t flash_ntn_stage_valid(sfud_flash_t flash)

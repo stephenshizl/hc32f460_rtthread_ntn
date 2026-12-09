@@ -44,6 +44,24 @@ struct reply_slot
 static struct rt_semaphore s_work;
 static rt_bool_t s_worker_ready;
 static volatile enum upgrade_job s_job;
+static struct rt_mutex s_upg_lock;
+static rt_bool_t s_upg_lock_inited = RT_FALSE;
+
+void ntn_upgrade_lock(void)
+{
+    if (s_upg_lock_inited)
+    {
+        rt_mutex_take(&s_upg_lock, RT_WAITING_FOREVER);
+    }
+}
+
+void ntn_upgrade_unlock(void)
+{
+    if (s_upg_lock_inited)
+    {
+        rt_mutex_release(&s_upg_lock);
+    }
+}
 static volatile enum upgrade_phase s_phase;
 static volatile enum upgrade_error s_error;
 static volatile rt_uint32_t s_progress, s_total;
@@ -590,7 +608,9 @@ static void upgrade_worker(void *parameter)
         if (rt_sem_take(&s_work, rt_tick_from_millisecond(250U)) == RT_EOK)
         {
             s_error = run_job(s_job);
+            ntn_upgrade_lock();
             s_job = JOB_NONE;
+            ntn_upgrade_unlock();
         }
     }
 }
@@ -599,6 +619,8 @@ static int ntn_upgrade_init(void)
 {
     rt_thread_t worker;
 
+    rt_mutex_init(&s_upg_lock, "mupg_lk", RT_IPC_FLAG_PRIO);
+    s_upg_lock_inited = RT_TRUE;
     if (!ntn_stage_load()) return RT_EOK;
     rt_sem_init(&s_work, "ntnwork", 0U, RT_IPC_FLAG_FIFO);
     worker = rt_thread_create("ntnupg", upgrade_worker, RT_NULL, 4096U, 16U, 10U);
@@ -628,11 +650,13 @@ void ntn_upgrade_pc_enter(void)
 
 static void begin_job(enum upgrade_job job)
 {
+    ntn_upgrade_lock();
     s_progress = 0U;
     s_total = job == JOB_INSTALL ? ntn_stage_install_size(ntn_stage_current()) :
               (job == JOB_HASH ? ntn_stage_image_size(ntn_stage_current()) : 0U);
     s_error = UPG_OK;
     s_job = job;
+    ntn_upgrade_unlock();
     rt_sem_release(&s_work);
 }
 

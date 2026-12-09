@@ -10,5 +10,7 @@ rt_bool_t ntn_upgrade_running(void);
 rt_bool_t ntn_upgrade_pc_active(void);
 rt_bool_t ntn_upgrade_pc_input(const rt_uint8_t *data, rt_size_t len);
 void ntn_upgrade_pc_enter(void);
+void ntn_upgrade_lock(void);
+void ntn_upgrade_unlock(void);
 
 #endif

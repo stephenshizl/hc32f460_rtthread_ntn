@@ -221,8 +221,9 @@ static void ctrl2_handle_local(rt_uint16_t request_id,
         memchr(payload, '\r', length - 2U) != RT_NULL ||
         memchr(payload, '\n', length - 2U) != RT_NULL ||
         !ctrl2_is_printable(payload, length - 2U) ||
-        !mcu_local_cmd_execute((const rt_uint8_t *)s_command, line_len,
-                               s_local_response, sizeof(s_local_response), &action))
+        !mcu_local_cmd_execute_ex((const rt_uint8_t *)s_command, line_len,
+                                   s_local_response, sizeof(s_local_response),
+                                   &action, MCU_CMD_CHANNEL_BLE))
     {
         ctrl2_send_text(CTRL2_TYPE_LOCAL_FINAL, request_id,
                         "\r\n+MCUERROR:1\r\nERROR\r\n");

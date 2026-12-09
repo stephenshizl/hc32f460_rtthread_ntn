@@ -52,6 +52,7 @@ typedef enum
 static rt_device_t              _gnss_dev          = RT_NULL;
 static struct rt_semaphore      _sem_rx;
 static struct rt_semaphore      _sem_cmd;
+static struct rt_semaphore      _sem_cfg;
 static struct rt_mutex          _mutex_data;
 static struct rt_mutex          _mutex_cmd;
 static rt_thread_t              _rx_thread         = RT_NULL;
@@ -68,6 +69,8 @@ static char                    *_cmd_resp_buf       = RT_NULL;
 static rt_size_t                _cmd_resp_size      = 0U;
 static rt_size_t                _cmd_resp_index     = 0U;
 static volatile rt_bool_t       _configured        = RT_FALSE;
+static volatile rt_bool_t       _cfg_pending       = RT_FALSE;
+static volatile rt_uint32_t     _power_gen         = 0U;
 
 /* UM220-IV-M protocol bodies. Checksums are generated when commands are sent. */
 static const char * const _gnss_cfg_bodies[] =
@@ -423,10 +426,22 @@ static rt_uint8_t nmea_split_fields(const char *sentence,
     return (count > 0U) ? 1U : 0U;
 }
 
+static void gnss_drain_uart_rx(void)
+{
+    rt_uint8_t ch;
+    if (_gnss_dev != RT_NULL)
+    {
+        while (rt_device_read(_gnss_dev, 0, &ch, 1) == 1)
+        {
+        }
+    }
+}
+
 /**
  * @brief Parse RMC sentence into decoded components
  */
-static nmea_res_t nmea_parse_rmc(const nmea_field_t *fields, rt_uint8_t field_count)
+static nmea_res_t nmea_parse_rmc(const nmea_field_t *fields, rt_uint8_t field_count,
+                                 rt_uint32_t gen)
 {
     rt_uint8_t hour, minute, second;
     rt_uint16_t year;
@@ -481,43 +496,46 @@ static nmea_res_t nmea_parse_rmc(const nmea_field_t *fields, rt_uint8_t field_co
 
     /* Update shared data under mutex */
     rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
-    _gnss_data.hour   = hour;
-    _gnss_data.minute = minute;
-    _gnss_data.second = second;
-    _gnss_data.utc_time = ((rt_uint32_t)hour * 10000) + ((rt_uint32_t)minute * 100) + second;
-
-    _gnss_data.year   = year;
-    _gnss_data.month  = month;
-    _gnss_data.day    = day;
-    _gnss_data.utc_date = ((rt_uint32_t)day * 10000) + ((rt_uint32_t)month * 100) + (year % 100);
-    _gnss_data.time_valid = RT_TRUE;
-    _gnss_data.time_update_tick = rt_tick_get();
-
-    _gnss_data.is_fixed   = valid;
-    _gnss_data.speed_cm_s = speed_cm_s;
-    _gnss_data.speed_valid = speed_valid;
-    _gnss_data.speed_kmh  = (float)speed_cm_s * 0.036f;
-    _gnss_data.course     = course;
-    _gnss_data.course_valid = course_valid;
-    if (course_valid)
+    if (hw_power_rnss_get() && gen == _power_gen)
     {
-        rt_uint32_t course_cdeg = (rt_uint32_t)(course * 100.0f + 0.5f);
-        _gnss_data.course_cdeg = (rt_uint16_t)((course_cdeg > 35999U) ? 35999U : course_cdeg);
-    }
-    else
-    {
-        _gnss_data.course_cdeg = 0U;
-    }
+        _gnss_data.hour   = hour;
+        _gnss_data.minute = minute;
+        _gnss_data.second = second;
+        _gnss_data.utc_time = ((rt_uint32_t)hour * 10000) + ((rt_uint32_t)minute * 100) + second;
 
-    if (valid)
-    {
-        _gnss_data.latitude_e7  = lat_e7;
-        _gnss_data.longitude_e7 = lon_e7;
-        _gnss_data.lat_dir      = fields[4].ptr[0];
-        _gnss_data.lon_dir      = fields[6].ptr[0];
-        _gnss_data.latitude     = (double)lat_e7 / 10000000.0;
-        _gnss_data.longitude    = (double)lon_e7 / 10000000.0;
-        _gnss_data.last_update_tick = rt_tick_get();
+        _gnss_data.year   = year;
+        _gnss_data.month  = month;
+        _gnss_data.day    = day;
+        _gnss_data.utc_date = ((rt_uint32_t)day * 10000) + ((rt_uint32_t)month * 100) + (year % 100);
+        _gnss_data.time_valid = RT_TRUE;
+        _gnss_data.time_update_tick = rt_tick_get();
+
+        _gnss_data.is_fixed   = valid;
+        _gnss_data.speed_cm_s = speed_cm_s;
+        _gnss_data.speed_valid = speed_valid;
+        _gnss_data.speed_kmh  = (float)speed_cm_s * 0.036f;
+        _gnss_data.course     = course;
+        _gnss_data.course_valid = course_valid;
+        if (course_valid)
+        {
+            rt_uint32_t course_cdeg = (rt_uint32_t)(course * 100.0f + 0.5f);
+            _gnss_data.course_cdeg = (rt_uint16_t)((course_cdeg > 35999U) ? 35999U : course_cdeg);
+        }
+        else
+        {
+            _gnss_data.course_cdeg = 0U;
+        }
+
+        if (valid)
+        {
+            _gnss_data.latitude_e7  = lat_e7;
+            _gnss_data.longitude_e7 = lon_e7;
+            _gnss_data.lat_dir      = fields[4].ptr[0];
+            _gnss_data.lon_dir      = fields[6].ptr[0];
+            _gnss_data.latitude     = (double)lat_e7 / 10000000.0;
+            _gnss_data.longitude    = (double)lon_e7 / 10000000.0;
+            _gnss_data.last_update_tick = rt_tick_get();
+        }
     }
     rt_mutex_release(&_mutex_data);
 
@@ -527,7 +545,8 @@ static nmea_res_t nmea_parse_rmc(const nmea_field_t *fields, rt_uint8_t field_co
 /**
  * @brief Parse GGA sentence into decoded components
  */
-static nmea_res_t nmea_parse_gga(const nmea_field_t *fields, rt_uint8_t field_count)
+static nmea_res_t nmea_parse_gga(const nmea_field_t *fields, rt_uint8_t field_count,
+                                 rt_uint32_t gen)
 {
     rt_uint8_t hour, minute, second;
     rt_uint32_t fix_quality;
@@ -578,29 +597,32 @@ static nmea_res_t nmea_parse_gga(const nmea_field_t *fields, rt_uint8_t field_co
 
     /* Update shared data under mutex */
     rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
-    _gnss_data.hour        = hour;
-    _gnss_data.minute      = minute;
-    _gnss_data.second      = second;
-    _gnss_data.utc_time    = ((rt_uint32_t)hour * 10000) + ((rt_uint32_t)minute * 100) + second;
-
-    _gnss_data.fix_quality = (rt_uint8_t)fix_quality;
-    _gnss_data.sats_used   = (rt_uint8_t)satellites;
-    _gnss_data.hdop        = hdop;
-    _gnss_data.altitude    = alt;
-    _gnss_data.altitude_valid = (fix_quality > 0U && altitude_valid) ? RT_TRUE : RT_FALSE;
-    _gnss_data.altitude_mm = _gnss_data.altitude_valid ?
-        (rt_int32_t)((alt >= 0.0f) ? (alt * 1000.0f + 0.5f) : (alt * 1000.0f - 0.5f)) : 0;
-    _gnss_data.is_fixed    = (fix_quality > 0U) ? RT_TRUE : RT_FALSE;
-
-    if (fix_quality > 0U)
+    if (hw_power_rnss_get() && gen == _power_gen)
     {
-        _gnss_data.latitude_e7  = lat_e7;
-        _gnss_data.longitude_e7 = lon_e7;
-        _gnss_data.lat_dir      = fields[3].ptr[0];
-        _gnss_data.lon_dir      = fields[5].ptr[0];
-        _gnss_data.latitude     = (double)lat_e7 / 10000000.0;
-        _gnss_data.longitude    = (double)lon_e7 / 10000000.0;
-        _gnss_data.last_update_tick = rt_tick_get();
+        _gnss_data.hour        = hour;
+        _gnss_data.minute      = minute;
+        _gnss_data.second      = second;
+        _gnss_data.utc_time    = ((rt_uint32_t)hour * 10000) + ((rt_uint32_t)minute * 100) + second;
+
+        _gnss_data.fix_quality = (rt_uint8_t)fix_quality;
+        _gnss_data.sats_used   = (rt_uint8_t)satellites;
+        _gnss_data.hdop        = hdop;
+        _gnss_data.altitude    = alt;
+        _gnss_data.altitude_valid = (fix_quality > 0U && altitude_valid) ? RT_TRUE : RT_FALSE;
+        _gnss_data.altitude_mm = _gnss_data.altitude_valid ?
+            (rt_int32_t)((alt >= 0.0f) ? (alt * 1000.0f + 0.5f) : (alt * 1000.0f - 0.5f)) : 0;
+        _gnss_data.is_fixed    = (fix_quality > 0U) ? RT_TRUE : RT_FALSE;
+
+        if (fix_quality > 0U)
+        {
+            _gnss_data.latitude_e7  = lat_e7;
+            _gnss_data.longitude_e7 = lon_e7;
+            _gnss_data.lat_dir      = fields[3].ptr[0];
+            _gnss_data.lon_dir      = fields[5].ptr[0];
+            _gnss_data.latitude     = (double)lat_e7 / 10000000.0;
+            _gnss_data.longitude    = (double)lon_e7 / 10000000.0;
+            _gnss_data.last_update_tick = rt_tick_get();
+        }
     }
     rt_mutex_release(&_mutex_data);
 
@@ -610,7 +632,7 @@ static nmea_res_t nmea_parse_gga(const nmea_field_t *fields, rt_uint8_t field_co
 /**
  * @brief Dispatch complete line to NMEA parser with checksum and split verification
  */
-static void nmea_process_sentence(const char *sentence, rt_uint16_t length)
+static void nmea_process_sentence(const char *sentence, rt_uint16_t length, rt_uint32_t gen)
 {
     nmea_field_t fields[NMEA_MAX_FIELDS];
     rt_uint16_t star_idx = length;
@@ -682,13 +704,13 @@ static void nmea_process_sentence(const char *sentence, rt_uint16_t length)
 
     if (nmea_sentence_matches(&fields[0], 'R', 'M', 'C') != 0U)
     {
-        nmea_res_t res = nmea_parse_rmc(fields, field_cnt);
+        nmea_res_t res = nmea_parse_rmc(fields, field_cnt, gen);
         if (res == NMEA_RES_OK_RMC) _gnss_stats.rmc_ok++;
         else _gnss_stats.format_error++;
     }
     else if (nmea_sentence_matches(&fields[0], 'G', 'G', 'A') != 0U)
     {
-        nmea_res_t res = nmea_parse_gga(fields, field_cnt);
+        nmea_res_t res = nmea_parse_gga(fields, field_cnt, gen);
         if (res == NMEA_RES_OK_GGA) _gnss_stats.gga_ok++;
         else _gnss_stats.format_error++;
     }
@@ -831,7 +853,7 @@ static rt_err_t gnss_exec_body(const char *body, char *response,
     return result;
 }
 
-rt_err_t gnss_configure_all(void)
+static rt_err_t gnss_configure_all_gen(rt_uint32_t cfg_gen)
 {
     char response[GNSS_CFG_RESP_MAX_SZ];
     rt_err_t result = -RT_ERROR;
@@ -840,14 +862,30 @@ rt_err_t gnss_configure_all(void)
     {
         return -RT_ERROR;
     }
+
+    rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+    if (!hw_power_rnss_get() || cfg_gen != _power_gen)
+    {
+        rt_mutex_release(&_mutex_data);
+        return -RT_EBUSY;
+    }
     _configured = RT_FALSE;
+    rt_mutex_release(&_mutex_data);
 
     for (rt_size_t i = 0U;
          i < (sizeof(_gnss_cfg_bodies) / sizeof(_gnss_cfg_bodies[0])); i++)
     {
+        if (!hw_power_rnss_get() || cfg_gen != _power_gen)
+        {
+            return -RT_EBUSY;
+        }
         result = -RT_ERROR;
         for (rt_uint8_t attempt = 0U; attempt < GNSS_CFG_RETRY_COUNT; attempt++)
         {
+            if (!hw_power_rnss_get() || cfg_gen != _power_gen)
+            {
+                return -RT_EBUSY;
+            }
             result = gnss_exec_body(_gnss_cfg_bodies[i], response,
                                     sizeof(response), GNSS_CFG_TIMEOUT_MS);
             if (result == RT_EOK)
@@ -867,10 +905,12 @@ rt_err_t gnss_configure_all(void)
         rt_thread_mdelay((i == 0U) ? 300U : 60U);
     }
 
-    _configured = RT_TRUE;
-
     /* Read back constellation mode for diagnostics. A failed query does not undo
      * the acknowledged set commands above. */
+    if (!hw_power_rnss_get() || cfg_gen != _power_gen)
+    {
+        return -RT_EBUSY;
+    }
     result = gnss_exec_body("CFGSYS", response, sizeof(response), GNSS_CFG_TIMEOUT_MS);
     if (result == RT_EOK)
     {
@@ -880,24 +920,117 @@ rt_err_t gnss_configure_all(void)
     {
         LOG_W("UM220 CFGSYS readback unavailable (%d)", result);
     }
+
+    rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+    if (!hw_power_rnss_get() || cfg_gen != _power_gen)
+    {
+        rt_mutex_release(&_mutex_data);
+        return -RT_EBUSY;
+    }
+    _configured = RT_TRUE;
+    _cfg_pending = RT_FALSE;
+    rt_mutex_release(&_mutex_data);
+
     LOG_I("UM220 runtime GNSS configuration complete; no CFGSAVE flash write");
     return RT_EOK;
 }
 
+rt_err_t gnss_configure_all(void)
+{
+    return gnss_configure_all_gen(_power_gen);
+}
+
 rt_bool_t gnss_is_configured(void)
 {
-    return _configured;
+    rt_bool_t configured;
+    if (!_inited)
+    {
+        return _configured;
+    }
+    rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+    configured = _configured;
+    rt_mutex_release(&_mutex_data);
+    return configured;
+}
+
+rt_err_t gnss_power_set(rt_bool_t on)
+{
+    if (!_inited)
+    {
+        hw_power_rnss_set(on);
+        return RT_EOK;
+    }
+
+    rt_mutex_take(&_mutex_cmd, RT_WAITING_FOREVER);
+    if (on)
+    {
+        if (hw_power_rnss_get())
+        {
+            rt_mutex_release(&_mutex_cmd);
+            return RT_EOK;
+        }
+        rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+        _power_gen++;
+        _configured = RT_FALSE;
+        _cfg_pending = RT_TRUE;
+        rt_memset(&_gnss_data, 0, sizeof(_gnss_data));
+        rt_mutex_release(&_mutex_data);
+
+        gnss_drain_uart_rx();
+        hw_power_rnss_set(RT_TRUE);
+        gnss_drain_uart_rx();
+        rt_sem_release(&_sem_cfg);
+    }
+    else
+    {
+        rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+        _power_gen++;
+        _configured = RT_FALSE;
+        _cfg_pending = RT_FALSE;
+        rt_memset(&_gnss_data, 0, sizeof(_gnss_data));
+        rt_mutex_release(&_mutex_data);
+
+        hw_power_rnss_set(RT_FALSE);
+        gnss_drain_uart_rx();
+    }
+    rt_mutex_release(&_mutex_cmd);
+    return RT_EOK;
 }
 
 static void gnss_cfg_thread_entry(void *parameter)
 {
+    rt_uint32_t gen;
+    rt_uint32_t elapsed;
     (void)parameter;
 
-    /* UM220 requires startup time after power-on/reset before accepting commands. */
-    rt_thread_mdelay(1000U);
-    if (gnss_configure_all() != RT_EOK)
+    for (;;)
     {
-        LOG_E("Automatic UM220 constellation configuration failed");
+        gen = _power_gen;
+        for (elapsed = 0U; elapsed < 1000U; elapsed += 100U)
+        {
+            if (!hw_power_rnss_get() || gen != _power_gen)
+            {
+                break;
+            }
+            rt_thread_mdelay(100U);
+        }
+
+        if (hw_power_rnss_get() && gen == _power_gen)
+        {
+            if (gnss_configure_all_gen(gen) != RT_EOK)
+            {
+                LOG_E("Automatic UM220 constellation configuration failed");
+            }
+        }
+
+        rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+        if (gen == _power_gen)
+        {
+            _cfg_pending = RT_FALSE;
+        }
+        rt_mutex_release(&_mutex_data);
+
+        rt_sem_take(&_sem_cfg, RT_WAITING_FOREVER);
     }
 }
 
@@ -912,14 +1045,32 @@ static void gnss_rx_thread_entry(void *parameter)
     char line_buf[GNSS_NMEA_LINE_MAX_SZ];
     rt_uint16_t line_len = 0U;
     rt_uint8_t collecting = 0U;
+    rt_uint32_t line_gen = 0U;
     rt_uint8_t ch = 0U;
 
     LOG_I("GNSS parser thread (high-robustness engine) running...");
 
     while (1)
     {
+        if (!hw_power_rnss_get())
+        {
+            gnss_drain_uart_rx();
+            line_len = 0U;
+            collecting = 0U;
+            rt_sem_take(&_sem_rx, rt_tick_from_millisecond(5000));
+            task_wdt_heartbeat_by_name("gnss");
+            continue;
+        }
+
         while (rt_device_read(_gnss_dev, 0, &ch, 1) == 1)
         {
+            if (!hw_power_rnss_get())
+            {
+                gnss_drain_uart_rx();
+                line_len = 0U;
+                collecting = 0U;
+                break;
+            }
             _gnss_stats.bytes++;
 
             if (ch == (rt_uint8_t)'$')
@@ -930,6 +1081,7 @@ static void gnss_rx_thread_entry(void *parameter)
                 }
                 collecting = 1U;
                 line_len = 0U;
+                line_gen = _power_gen;
                 line_buf[line_len++] = '$';
                 continue;
             }
@@ -946,12 +1098,12 @@ static void gnss_rx_thread_entry(void *parameter)
                 {
                     parse_len--;
                 }
-                if (parse_len > 0U)
+                if (parse_len > 0U && hw_power_rnss_get() && line_gen == _power_gen)
                 {
                     line_buf[parse_len] = '\0';
                     if (gnss_line_is_navigation_nmea(line_buf, parse_len))
                     {
-                        nmea_process_sentence(line_buf, parse_len);
+                        nmea_process_sentence(line_buf, parse_len, line_gen);
                     }
                     else
                     {
@@ -1027,6 +1179,7 @@ int gnss_init(void)
     rt_memset(&_gnss_stats, 0, sizeof(_gnss_stats));
     rt_sem_init(&_sem_rx, "sgnss_rx", 0, RT_IPC_FLAG_PRIO);
     rt_sem_init(&_sem_cmd, "sgnss_cmd", 0, RT_IPC_FLAG_PRIO);
+    rt_sem_init(&_sem_cfg, "sgnss_cfg", 0, RT_IPC_FLAG_PRIO);
     rt_mutex_init(&_mutex_data, "mgnss_dt", RT_IPC_FLAG_PRIO);
     rt_mutex_init(&_mutex_cmd, "mgnss_cmd", RT_IPC_FLAG_PRIO);
 

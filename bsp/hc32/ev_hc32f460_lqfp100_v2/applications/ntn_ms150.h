@@ -133,6 +133,13 @@ int ntn_ms150_init(void);
 void ntn_power_set(rt_bool_t on);
 
 /**
+ * @brief Checked power control for MS150 modem and external PA
+ * @param on RT_TRUE to power up modem + PA, RT_FALSE to power down
+ * @return RT_EOK on success, -RT_EBUSY if upgrade/recovery/command channel is busy
+ */
+rt_err_t ntn_power_set_checked(rt_bool_t on);
+
+/**
  * @brief Hardware reset pulse to MS150 (PA8 high active pulse)
  * @param pulse_ms Pulse width in milliseconds (default 200ms)
  */
