@@ -28,6 +28,7 @@ NTN_FUNCTIONS = [
     "at_line_reset_locked", "at_line_timeout_entry",
     "at_line_timeout_process", "ntn_exec_cmd_locked", "ntn_command_recover_locked",
     "ntn_exec_cmd_internal", "ntn_exec_cmd", "ntn_debug_exec_cmd", "ntn_at",
+    "ntn_power_set_internal", "ntn_power_set_checked",
 ]
 POWER_FUNCTIONS = ["ntn_power_on", "hw_reset_ntn", "hw_ntn_start_mode", "hw_power_ntn_set",
                    "hw_ntn_wakeup_set", "hw_ntn_wakeup_pulse", "power_wakeup_ntn"]
@@ -54,6 +55,8 @@ static rt_bool_t ntn_upgrade_running(void) { return upgrade_busy; }
 static rt_bool_t ntn_upgrade_recovery_pending(void) { return recovery_pending; }
 static rt_bool_t ntn_upgrade_pc_active(void) { return 0; }
 static void ntn_upgrade_pc_enter(void) {}
+static void ntn_upgrade_lock(void) {}
+static void ntn_upgrade_unlock(void) {}
 static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *bytes, rt_size_t length)
 { (void)bytes; (void)length; return _upgrade_uart; }
 #define RT_TRUE 1
@@ -65,6 +68,7 @@ static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *bytes, rt_size_t length)
 #define RT_EFULL 3
 #define RT_EBUSY 4
 #define RT_EINVAL 5
+#define RT_EIO 6
 #define RT_WAITING_FOREVER -1
 #define RT_UNUSED(x) (void)(x)
 #define LOG_I(...) ((void)0)
@@ -89,7 +93,12 @@ static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *bytes, rt_size_t length)
 #define PIN_HIGH 1
 #define PIN_MODE_OUTPUT 1
 #define PARAM_MODE_AT_PASSTHROUGH 0
-static int _mutex_cmd, _mutex_resp, _mutex_at_line;
+static int _mutex_cmd, _mutex_resp, _mutex_at_line, _service_lock;
+enum { NTN_REG_UNKNOWN = 0 };
+enum { NTN_SERVICE_DISABLED = 0 };
+static struct { int send_ready, reg_status, state, last_error; } _service_status;
+static rt_uint8_t _service_fail_count;
+static rt_tick_t _service_next_retry;
 struct semaphore { int count; };
 static struct semaphore _sem_resp, _sem_rx, _sem_awake;
 static struct { unsigned at_cmds_sent, at_cmds_ok, at_cmds_err, rx_bytes, bridge_ntn_to_pc; } _stats;
@@ -107,13 +116,8 @@ static rt_bool_t hw_power_rnss_get(void) { return _rnss_power_state; }
 static void hw_power_bt_set(rt_bool_t on) { bt_pwr_calls++; _bt_power_state = on; }
 static int hw_ntn_status_get(void) { return _ntn_power_state; }
 static rt_err_t gnss_power_set(rt_bool_t on) { gps_pwr_calls++; _rnss_power_state = on; return RT_EOK; }
-static rt_err_t ntn_power_set_checked(rt_bool_t on) {
-    if (upgrade_busy || _upgrade_uart || recovery_pending || _debug_locked) return -RT_EBUSY;
-    ntn_pwr_calls++;
-    _ntn_power_gen++;
-    _ntn_power_state = on;
-    return RT_EOK;
-}
+static rt_err_t ntn_power_set_checked(rt_bool_t on);
+void hw_power_ntn_set(rt_bool_t on);
 typedef struct {
     rt_bool_t sfud_ready, fal_ready, size_known;
     char chip_name[32];
@@ -264,6 +268,8 @@ static void reset_state(void) {
     _upgrade_uart = upgrade_busy = recovery_pending = 0;
     _ntn_power_state = _bt_power_state = _rnss_power_state = 1;
     bt_pwr_calls = gps_pwr_calls = ntn_pwr_calls = 0;
+    _service_next_retry = 0; _service_fail_count = 0;
+    memset(&_service_status, 0, sizeof(_service_status));
     uart_tx_len = pc_rx_len = rx_pos = 0;
     uart_tx[0] = pc_rx[0] = last_pc_error[0] = 0;
 }
@@ -455,16 +461,22 @@ int main(void) {
         }
         assert(!mcu_local_cmd_execute_ex((const rt_uint8_t *)"at+mcupwr?", strlen("at+mcupwr?"), big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
     }
-    /* R03: Simulated tick wraparound check around 0x7FFFFFFF / 0x80000000 / 0xFFFFFFFF. */
+    /* R03: Production ntn_power_set_checked() OFF->ON at 0x7FFFFFFF / 0x80000000 / 0xFFFFFFF0. */
     {
         rt_tick_t ticks[] = { 1000U, 0x7FFFFFFFUL, 0x80000000UL, 0xFFFFFFF0UL };
         for (int i = 0; i < 4; i++) {
-            rt_tick_t t_now = ticks[i];
-            rt_tick_t next_retry = t_now; /* as set by ntn_power_set_internal */
-            assert((rt_int32_t)(t_now - next_retry) >= 0); /* immediately ready */
-            next_retry = t_now + 5000U;
-            assert((rt_int32_t)(t_now - next_retry) < 0);  /* short backoff active */
-            assert((rt_int32_t)((t_now + 5000U) - next_retry) >= 0); /* backoff expires */
+            reset_state();
+            now = ticks[i];
+            _service_next_retry = now - 60000U;
+            assert(ntn_power_set_checked(RT_FALSE) == RT_EOK && _ntn_power_state == 0);
+            now += 100U;
+            assert(ntn_power_set_checked(RT_TRUE) == RT_EOK && _ntn_power_state == 1);
+            /* Must be immediately ready (if _service_next_retry were 0U, this fails at 0x80000000UL). */
+            assert((rt_int32_t)(now - _service_next_retry) >= 0);
+            /* Verify normal short backoff after failure still blocks until expiry. */
+            _service_next_retry = now + 5000U;
+            assert((rt_int32_t)(now - _service_next_retry) < 0);
+            assert((rt_int32_t)((now + 5000U) - _service_next_retry) >= 0);
         }
     }
     /* Mode 0 passthrough when NTN is powered off must fail immediately without _pc_command_active. */
