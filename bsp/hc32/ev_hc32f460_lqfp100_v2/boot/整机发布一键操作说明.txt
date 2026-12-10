@@ -1,41 +1,81 @@
 HC32F460 BL1 + BL2 + App 整机发布一键操作说明
 
-适用场景：BL1、BL2、App 都可能修改，需要重新生成工厂 J-Flash 整机包。
+适用场景：在 Windows 上编译 BL1、BL2、App，签名并生成工厂 J-Flash 整机包。以下以 PowerShell 为主，Git Bash 用法见第 5 步。
 
-当前测试密钥：
-build\ntn-ota\dev-private.pem
-build\ntn-ota\dev-public.pem
+1. 新电脑安装构建工具
 
-在完整仓库检出下的 bsp\hc32\ev_hc32f460_lqfp100_v2 目录执行。新电脑按自己的克隆路径进入该目录。
-Keil 需配有 HC32F460 设备包、ARM Compiler 5（BL1 / App）及 ARM Compiler 6（BL2）。
-MCUboot 2.4.0 源码、imgtool 工具和许可证在 boot\third_party\mcuboot-2.4.0，由 Git 提供。一键脚本先检查本地源码，再生成工程并编译。
-首次准备 Python 环境时，安装脚本依赖。
+安装 Git for Windows 和 Python 3.12。安装 Python 时勾选将 Python 加入 PATH，安装完成后重新打开 PowerShell。
+安装 Keil MDK5，并在 Keil 中准备 HDSC.HC32F460.1.0.11 设备包、ARM Compiler 5 和 6。项目已验证的组合为 BL1 / App 使用 ARM Compiler 5.06 Update 6、BL2 使用 ARM Compiler 6.21。记录实际安装目录中的 UV4.exe 完整路径，第 4 步会用到。
+在 PowerShell 执行以下命令，确认 Git、Python 和当前 Python 的 pip 都能使用。
 
-PowerShell：
+git --version
+python --version
+python -m pip --version
+
+2. 从 GitHub 或公司 origin 克隆 work_v1_boot_fix
+
+先定位到准备存放代码的父目录。下面以个人目录中的 source 为例。可将 $projectParent 改为自己的代码目录。
+
+$projectParent = Join-Path $env:USERPROFILE 'source'
+New-Item -ItemType Directory -Force -Path $projectParent | Out-Null
+Set-Location -LiteralPath $projectParent
+
+以下两条克隆命令选一条。GitHub 使用 HTTPS 仓库权限，公司 origin 使用 SSH 仓库权限。两条命令都把代码检出到 hc32f460_rtthread_ntn。
+
+GitHub：
+git clone --single-branch --branch work_v1_boot_fix https://github.com/stephenshizl/hc32f460_rtthread_ntn.git hc32f460_rtthread_ntn
+
+公司 origin：
+git clone --single-branch --branch work_v1_boot_fix git@youyoutech.hopto.org:Mcu/hc32f460_rtthread_ntn.git hc32f460_rtthread_ntn
+
+克隆成功后进入 BSP 根目录。后面的依赖安装、工程生成及一键编译命令均在此目录运行。
+
+Set-Location -LiteralPath '.\hc32f460_rtthread_ntn\bsp\hc32\ev_hc32f460_lqfp100_v2'
+git branch --show-current
+git log -1 --oneline
+
+3. 安装 Python 依赖并检查 MCUboot
+
+MCUboot 2.4.0 源码、imgtool 工具和许可证已随 Git 检出，位置为 boot\third_party\mcuboot-2.4.0。
+以下命令使用当前 python 安装签名、打包等依赖，并确认仓库里的 MCUboot 文件齐全。命令失败时先处理报错，再继续编译。
+
 python -m pip install -r .\boot\third_party\mcuboot-2.4.0\scripts\requirements.txt
+python .\boot\prepare_mdk.py --check-mcuboot
 
-Git Bash：
-python -m pip install -r ./boot/third_party/mcuboot-2.4.0/scripts/requirements.txt
+4. 在 PowerShell 首次一键编译
 
-Build ID 是 32 位十六进制的固件唯一身份。下方版本 1.0.6 和 Build ID 均为示例，执行时填写本次发布值。
-它不属于版本号、密钥、地址或 Git 提交号。不要从 git log 复制。
-每个新发布版本生成一个新的 Build ID。Git Bash：python -c "import secrets; print(secrets.token_hex(16))"
-每个新发布版本生成一个新的 Build ID。PowerShell：[guid]::NewGuid().ToString('N')
-每执行一次生成命令都会得到不同值。一次发布只生成一次，复制并记录该值；本次 BL2、BL1、App、签名和打包命令全部使用同一个 Build ID，不要中途再次生成。
+整段执行。按提示填 Keil 实际的 UV4.exe 路径，例如 D:\soft\codeSoft\Keil_v5\UV4\UV4.exe。输入完整路径时无需加引号，即使路径含空格也可直接输入。
+下例使用开发测试签名密钥。填写本次构建的版本号，例如 1.0.23。每次新发布只生成一个 Build ID，并随版本和产物哈希一起记录。正式签名按本文末尾的密钥说明执行。
 
-Git Bash：在 BSP 根目录执行下面一条命令。
-./boot/release_all.sh --version 1.0.6 --build-id 91fc64cf7b2443eaa7fdbb6026112006 --private-key ./build/ntn-ota/dev-private.pem --public-key ./build/ntn-ota/dev-public.pem
+$uv4 = Read-Host '请输入本机 UV4.exe 的完整路径'
+if (-not (Test-Path -LiteralPath $uv4 -PathType Leaf)) {
+    throw "找不到 UV4.exe，请检查路径：$uv4"
+}
+$releaseVersion = Read-Host '请输入本次构建版本号（例如 1.0.23）'
+$buildId = [guid]::NewGuid().ToString('N')
+Write-Host "本次 Build ID 为 $buildId"
 
-PowerShell：在 BSP 根目录执行下面一条命令。
-.\boot\release_all.ps1 -Version 1.0.6 -BuildId 91fc64cf7b2443eaa7fdbb6026112006 -PrivateKey .\build\ntn-ota\dev-private.pem -PublicKey .\build\ntn-ota\dev-public.pem
+.\boot\release_all.ps1 -Version $releaseVersion -BuildId $buildId `
+    -PrivateKey .\build\ntn-ota\dev-private.pem `
+    -PublicKey .\build\ntn-ota\dev-public.pem `
+    -Uv4 $uv4
 
-release_all.sh 默认 Keil 路径：/d/soft/codeSoft/Keil_v5/UV4/UV4.exe。
-Git Bash 的 Keil 实际路径不同，命令末尾增加：--uv4 /d/实际目录/UV4.exe
-release_all.ps1 默认 Keil 路径：D:\soft\codeSoft\Keil_v5\UV4\UV4.exe。
-PowerShell 的 Keil 实际路径不同，命令末尾增加：-Uv4 F:\实际目录\UV4.exe
-测试密钥路径也可替换：Git Bash 使用 /f/目录/文件.pem；PowerShell 使用 F:\目录\文件.pem。
+脚本依次编译 BL2、BL1、App，并完成签名和整机打包。结束后确认三份 Keil 日志均为 0 Error(s)，并记录产物的 SHA-256。
 
-脚本自动完成：生成 App/BL2 配置，编译 BL2，生成 BL1 对 BL2 的 SHA-256 信任摘要，编译 BL1，编译 App，签名 App，生成整机包。
+Get-ChildItem -Path '.\build\ntn-ota\release-ntn-ota-*.log' | Select-String -Pattern 'Error\(s\)'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\build\ntn-ota\ntn-ota-l0.hex'
+
+5. 使用 Git Bash 时
+
+完成以上工具、克隆和 Python 依赖准备后，也可以在 BSP 根目录使用 Git Bash。把 /f/实际目录/UV4.exe 改为本机 Keil 安装路径。
+
+read -r -p '请输入本次构建版本号：' release_version
+build_id=$(python -c "import secrets; print(secrets.token_hex(16))")
+printf '本次 Build ID 为 %s\n' "$build_id"
+
+./boot/release_all.sh --version "$release_version" --build-id "$build_id" \
+  --private-key ./build/ntn-ota/dev-private.pem --public-key ./build/ntn-ota/dev-public.pem \
+  --uv4 '/f/实际目录/UV4.exe'
 
 成功后工厂 J-Flash 只使用下面一个文件：
 build\ntn-ota\ntn-ota-l0.hex
