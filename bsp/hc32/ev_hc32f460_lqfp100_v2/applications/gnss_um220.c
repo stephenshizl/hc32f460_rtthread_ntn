@@ -860,12 +860,6 @@ static rt_err_t gnss_exec_body_gen(const char *body, char *response,
     return result;
 }
 
-static rt_err_t gnss_exec_body(const char *body, char *response,
-                               rt_size_t response_size, rt_uint32_t timeout_ms)
-{
-    return gnss_exec_body_gen(body, response, response_size, timeout_ms, RT_FALSE, 0U);
-}
-
 static rt_err_t gnss_configure_all_gen(rt_uint32_t cfg_gen)
 {
     char response[GNSS_CFG_RESP_MAX_SZ];

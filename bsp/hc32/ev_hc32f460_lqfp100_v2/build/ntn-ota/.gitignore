@@ -1,6 +1,7 @@
 # Deliberately versioned L0 release inputs and deliverables.
 *
 !.gitignore
+!.gitattributes
 !dev-private.pem
 !dev-public.pem
 !ota_bl2_digest.h

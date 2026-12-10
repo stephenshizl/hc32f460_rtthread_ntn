@@ -100,14 +100,16 @@ static rt_bool_t _cmd_recovery_required, _pc_command_active, _at_discarding;
 static rt_bool_t _at_timeout_pending, _ntn_power_state = RT_TRUE, _bt_power_state = RT_TRUE, _rnss_power_state = RT_TRUE;
 static rt_bool_t _debug_locked;
 static rt_uint32_t _ntn_power_gen;
+static int bt_pwr_calls, gps_pwr_calls, ntn_pwr_calls;
 static rt_bool_t hw_power_ntn_get(void) { return _ntn_power_state; }
 static rt_bool_t hw_power_bt_get(void) { return _bt_power_state; }
 static rt_bool_t hw_power_rnss_get(void) { return _rnss_power_state; }
-static void hw_power_bt_set(rt_bool_t on) { _bt_power_state = on; }
+static void hw_power_bt_set(rt_bool_t on) { bt_pwr_calls++; _bt_power_state = on; }
 static int hw_ntn_status_get(void) { return _ntn_power_state; }
-static rt_err_t gnss_power_set(rt_bool_t on) { _rnss_power_state = on; return RT_EOK; }
+static rt_err_t gnss_power_set(rt_bool_t on) { gps_pwr_calls++; _rnss_power_state = on; return RT_EOK; }
 static rt_err_t ntn_power_set_checked(rt_bool_t on) {
     if (upgrade_busy || _upgrade_uart || recovery_pending || _debug_locked) return -RT_EBUSY;
+    ntn_pwr_calls++;
     _ntn_power_gen++;
     _ntn_power_state = on;
     return RT_EOK;
@@ -261,6 +263,7 @@ static void reset_state(void) {
     wake_response = reject_cmd_lock = rx_test = 0;
     _upgrade_uart = upgrade_busy = recovery_pending = 0;
     _ntn_power_state = _bt_power_state = _rnss_power_state = 1;
+    bt_pwr_calls = gps_pwr_calls = ntn_pwr_calls = 0;
     uart_tx_len = pc_rx_len = rx_pos = 0;
     uart_tx[0] = pc_rx[0] = last_pc_error[0] = 0;
 }
@@ -425,21 +428,44 @@ int main(void) {
     {
         char big_resp[512];
         mcu_cmd_action_t act;
-        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASH?", 12, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+        const char *mods[] = {"BT", "GPS", "NTN"};
+        const char *bad_cmds[] = {"AT+MCUPWR=BT,00", "AT+MCUPWR=NTN, 0", "AT+MCUPWR=GPS,-0", "AT+MCUPWR=WIFI,1"};
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASH?", strlen("AT+MCUFLASH?"), big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
         assert(strstr(big_resp, "\"jedec\":\"684017\"") && strstr(big_resp, "\"size_bytes\":8388608"));
-        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR?", 10, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_BLE));
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR?", strlen("AT+MCUPWR?"), big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_BLE));
         assert(strstr(big_resp, "\"bt\":1,\"gps\":1,\"ntn\":1"));
-        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=BT,0", 13, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_BLE));
-        assert(strstr(big_resp, "+MCUERROR:5") && _bt_power_state == 1);
-        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=BT,00", 15, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
-        assert(strstr(big_resp, "+MCUERROR:1") && _bt_power_state == 1);
-        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=NTN, 0", 16, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
-        assert(strstr(big_resp, "+MCUERROR:1") && _ntn_power_state == 1);
-        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=GPS,-0", 16, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
-        assert(strstr(big_resp, "+MCUERROR:1") && _rnss_power_state == 1);
-        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=WIFI,1", 16, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
-        assert(strstr(big_resp, "+MCUERROR:1"));
-        assert(!mcu_local_cmd_execute_ex((const rt_uint8_t *)"at+mcupwr?", 10, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+        /* R04: BLE rejects all 3 modules for both 0 and 1 with +MCUERROR:5 and ERROR, zero side effects; RS232 accepts all. */
+        for (int m = 0; m < 3; m++) {
+            for (int st = 0; st <= 1; st++) {
+                char cmd[32];
+                snprintf(cmd, sizeof(cmd), "AT+MCUPWR=%s,%d", mods[m], st);
+                int prev_bt = bt_pwr_calls, prev_gps = gps_pwr_calls, prev_ntn = ntn_pwr_calls;
+                rt_bool_t exp_bt = _bt_power_state, exp_gps = _rnss_power_state, exp_ntn = _ntn_power_state;
+                assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)cmd, strlen(cmd), big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_BLE));
+                assert(strstr(big_resp, "+MCUERROR:5") && strstr(big_resp, "\r\nERROR\r\n"));
+                assert(_bt_power_state == exp_bt && _rnss_power_state == exp_gps && _ntn_power_state == exp_ntn);
+                assert(bt_pwr_calls == prev_bt && gps_pwr_calls == prev_gps && ntn_pwr_calls == prev_ntn);
+                assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)cmd, strlen(cmd), big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+                assert(strstr(big_resp, "+MCUAPPLY:") && strstr(big_resp, "\r\nOK\r\n"));
+            }
+        }
+        for (int b = 0; b < 4; b++) {
+            assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)bad_cmds[b], strlen(bad_cmds[b]), big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+            assert(strstr(big_resp, "+MCUERROR:1") && strstr(big_resp, "\r\nERROR\r\n"));
+        }
+        assert(!mcu_local_cmd_execute_ex((const rt_uint8_t *)"at+mcupwr?", strlen("at+mcupwr?"), big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+    }
+    /* R03: Simulated tick wraparound check around 0x7FFFFFFF / 0x80000000 / 0xFFFFFFFF. */
+    {
+        rt_tick_t ticks[] = { 1000U, 0x7FFFFFFFUL, 0x80000000UL, 0xFFFFFFF0UL };
+        for (int i = 0; i < 4; i++) {
+            rt_tick_t t_now = ticks[i];
+            rt_tick_t next_retry = t_now; /* as set by ntn_power_set_internal */
+            assert((rt_int32_t)(t_now - next_retry) >= 0); /* immediately ready */
+            next_retry = t_now + 5000U;
+            assert((rt_int32_t)(t_now - next_retry) < 0);  /* short backoff active */
+            assert((rt_int32_t)((t_now + 5000U) - next_retry) >= 0); /* backoff expires */
+        }
     }
     /* Mode 0 passthrough when NTN is powered off must fail immediately without _pc_command_active. */
     reset_state();

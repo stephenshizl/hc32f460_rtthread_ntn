@@ -1,7 +1,7 @@
 {
   "layout": 1,
-  "app_version": "1.0.21",
-  "build_id": "860af419048f4ec8a65bf89bcdb3f46e",
+  "app_version": "1.0.22",
+  "build_id": "05bee090a8d249d1bae9ab6a060932f8",
   "public_key_sha256": "6207a795aa1da7c9106e79d785d344919badcaa50ef5e93a9afe7077ee54de6d",
   "icg": "66efdffffffefbffffffffffffffffffffffffffffffffffffffffffffffffff",
   "onchip": [
@@ -9,25 +9,25 @@
       "name": "bl1",
       "offset": 0,
       "size": 8900,
-      "sha256": "243b66ed02a9d03450c5915cb09ff3c78ead0b1ea467e7df29f579408a8275f9"
+      "sha256": "037e785b00fdbcc9a890e566893ae05f07acaec13e42c7746b1105e40fcf1bd3"
     },
     {
       "name": "bl2",
       "offset": 16384,
       "size": 114688,
-      "sha256": "3711acf94122bb337a0ed95af629fb84dd37c0ca8a285535b56a4f7c3bf3fd40"
+      "sha256": "487410b4a51a1839e193712588521aa4488adf8a7bcfbb4c1fcda27fba5ffe55"
     },
     {
       "name": "primary",
       "offset": 131072,
       "size": 385024,
-      "sha256": "860d1acb18bb6988335acd4a5ca7604483a3c55feaed2003703a51143c22accc"
+      "sha256": "8cadd7e0a0e248ab6675aadff214fd61211fd04ba0a9236783bab3179011b4a4"
     }
   ],
   "nor": {
     "file": "factory.signed.bin",
     "offset": 524288,
-    "size": 250996,
-    "sha256": "d783d488edfe369778c0a7e59786e8986e7fe023834877097e3e243f93d87ef1"
+    "size": 251000,
+    "sha256": "8bd8022e3b2f619ebf20e6a940c0a36c110e160f250dbe630b66ecc02fc96160"
   }
 }

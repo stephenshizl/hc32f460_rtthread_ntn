@@ -1377,7 +1377,7 @@ static rt_err_t ntn_power_set_internal(rt_bool_t on, rt_int32_t lock_timeout_ms,
 
             rt_mutex_take(&_service_lock, RT_WAITING_FOREVER);
             _service_fail_count = 0U;
-            _service_next_retry = 0U;
+            _service_next_retry = rt_tick_get();
             _service_status.send_ready = RT_FALSE;
             _service_status.reg_status = NTN_REG_UNKNOWN;
             _service_status.state = NTN_SERVICE_DISABLED;
