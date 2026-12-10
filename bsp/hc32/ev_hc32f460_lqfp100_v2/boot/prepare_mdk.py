@@ -3,28 +3,29 @@
 """Generate the signed-image App project from the maintained BSP project."""
 import argparse
 import hashlib
-import io
 from pathlib import Path
 import re
-from urllib.request import urlopen
 import xml.etree.ElementTree as ET
-import zipfile
 
 BSP = Path(__file__).resolve().parents[1]
 BOOT = BSP / "boot"
 GEN = BSP / "build" / "ntn-ota"
-MCUBOOT = GEN / "deps" / "mcuboot-2.4.0"
-MCUBOOT_SHA256 = "e45751e9e7c75aa924a30f9261e1bc6f601bc04c5270b9f6fb456c303d68ea0b"
+MCUBOOT = BOOT / "third_party" / "mcuboot-2.4.0"
 
 
-def fetch_mcuboot():
-    url = "https://codeload.github.com/mcu-tools/mcuboot/zip/refs/tags/v2.4.0"
-    with urlopen(url, timeout=60) as response:
-        data = response.read()
-    if hashlib.sha256(data).hexdigest() != MCUBOOT_SHA256:
-        raise ValueError("MCUboot archive checksum mismatch")
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        archive.extractall(MCUBOOT.parent)
+def require_mcuboot():
+    required = (
+        "LICENSE",
+        "NOTICE",
+        "boot/bootutil/src/loader.c",
+        "ext/tinycrypt/lib/source/ecc.c",
+        "ext/mbedtls-asn1/src/asn1parse.c",
+        "scripts/imgtool.py",
+        "scripts/imgtool/image.py",
+    )
+    missing = [name for name in required if not (MCUBOOT / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Incomplete MCUboot checkout at {MCUBOOT}: {', '.join(missing)}")
 
 
 def add_file(group, path, file_type="1"):
@@ -145,8 +146,6 @@ def bl2_project(public_key):
         'const struct bootutil_key bootutil_keys[] = {{key, &key_len}};\n'
         'const int bootutil_key_cnt = 1;\n', encoding="ascii")
 
-    if not (MCUBOOT / "boot" / "bootutil").is_dir():
-        raise ValueError(f"Extract the pinned MCUboot source to {MCUBOOT}")
     tree, target = project("bl2", layout_int("NTN_OTA_BL2_BASE"), layout_int("NTN_OTA_BL2_SIZE"))
     target.find("uAC6").text = "1"
     target.remove(target.find("pCCUsed"))
@@ -196,19 +195,22 @@ def bl2_project(public_key):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fetch-mcuboot", action="store_true")
+    parser.add_argument("--check-mcuboot", "--fetch-mcuboot", action="store_true",
+                        help="Check the MCUboot sources included in the Git checkout")
     parser.add_argument("--build-id", help="32 hexadecimal digits")
     parser.add_argument("--public-key", type=Path, help="P-256 public key PEM for BL2")
     parser.add_argument("--bl2-bin", type=Path, help="BL2 raw image to authenticate in BL1")
     parser.add_argument("--watchdog", action="store_true", help="Enable the ICG SWDT profile in BL1")
     args = parser.parse_args()
-    if not (args.fetch_mcuboot or args.build_id or args.public_key or args.bl2_bin):
-        parser.error("specify --fetch-mcuboot, --build-id, --public-key, or --bl2-bin")
+    if not (args.check_mcuboot or args.build_id or args.public_key or args.bl2_bin):
+        parser.error("specify --check-mcuboot, --build-id, --public-key, or --bl2-bin")
     if args.build_id and not re.fullmatch("[0-9a-fA-F]{32}", args.build_id):
         parser.error("--build-id must contain exactly 32 hex digits")
+    if args.check_mcuboot or args.public_key:
+        require_mcuboot()
+    if not (args.build_id or args.public_key or args.bl2_bin):
+        return
     GEN.mkdir(parents=True, exist_ok=True)
-    if args.fetch_mcuboot:
-        fetch_mcuboot()
     if args.build_id:
         values = ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(args.build_id))
         (GEN / "ota_build_id.h").write_text(f"#define NTN_OTA_BUILD_ID {{{values}}}\n", encoding="ascii")

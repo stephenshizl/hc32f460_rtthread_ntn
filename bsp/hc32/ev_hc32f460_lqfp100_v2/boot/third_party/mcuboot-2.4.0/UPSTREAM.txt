@@ -1,0 +1,12 @@
+MCUboot v2.4.0
+Source: https://codeload.github.com/mcu-tools/mcuboot/zip/refs/tags/v2.4.0
+Upstream archive SHA-256: e45751e9e7c75aa924a30f9261e1bc6f601bc04c5270b9f6fb456c303d68ea0b
+
+Unmodified upstream files used by the HC32F460 BL2 build and image packaging:
+  boot/bootutil/
+  ext/tinycrypt/lib/ and ext/tinycrypt/LICENSE
+  ext/mbedtls-asn1/include/, src/, and README
+  scripts/imgtool.py, scripts/imgtool/, and scripts/requirements.txt
+
+MCUboot LICENSE and NOTICE are included. Third-party notices in source
+headers are preserved. Signing keys are supplied by the release operator.

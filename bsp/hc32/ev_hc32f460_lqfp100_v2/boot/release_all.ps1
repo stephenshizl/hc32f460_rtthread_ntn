@@ -31,11 +31,16 @@ function Build-Target([string]$Project) {
     throw "$Project 在 600 秒内没有生成构建结果，请查看 $log"
 }
 
-python .\boot\prepare_mdk.py --build-id $BuildId --public-key $PublicKey
+function Invoke-ReleasePython {
+    python @args
+    if ($LASTEXITCODE -ne 0) { throw "Python step failed ($LASTEXITCODE): $($args[0]) $($args[1])" }
+}
+
+Invoke-ReleasePython .\boot\prepare_mdk.py --check-mcuboot --build-id $BuildId --public-key $PublicKey
 Build-Target 'ntn-ota-bl2.uvprojx'
-python .\boot\package_image.py extract-bl2
-python .\boot\prepare_mdk.py --bl2-bin .\build\ntn-ota\bl2.bin --watchdog
+Invoke-ReleasePython .\boot\package_image.py extract-bl2
+Invoke-ReleasePython .\boot\prepare_mdk.py --bl2-bin .\build\ntn-ota\bl2.bin --watchdog
 Build-Target 'ntn-ota-bl1.uvprojx'
 Build-Target 'ntn-ota-app.uvprojx'
-python .\boot\package_image.py provision --version $Version --key $PrivateKey --public-key $PublicKey
+Invoke-ReleasePython .\boot\package_image.py provision --version $Version --key $PrivateKey --public-key $PublicKey
 Get-FileHash .\build\ntn-ota\ntn-ota-l0.hex, .\build\ntn-ota\app.signed.bin, .\build\ntn-ota\factory.signed.bin -Algorithm SHA256

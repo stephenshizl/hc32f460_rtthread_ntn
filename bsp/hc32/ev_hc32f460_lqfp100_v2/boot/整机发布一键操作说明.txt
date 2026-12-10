@@ -6,9 +6,18 @@ HC32F460 BL1 + BL2 + App 整机发布一键操作说明
 build\ntn-ota\dev-private.pem
 build\ntn-ota\dev-public.pem
 
-执行目录统一为 BSP 根目录：F:\work-2026\work_code\rt-thread\bsp\hc32\ev_hc32f460_lqfp100_v2。
+在完整仓库检出下的 bsp\hc32\ev_hc32f460_lqfp100_v2 目录执行。新电脑按自己的克隆路径进入该目录。
+Keil 需配有 HC32F460 设备包、ARM Compiler 5（BL1 / App）及 ARM Compiler 6（BL2）。
+MCUboot 2.4.0 源码、imgtool 工具和许可证在 boot\third_party\mcuboot-2.4.0，由 Git 提供。一键脚本先检查本地源码，再生成工程并编译。
+首次准备 Python 环境时，安装脚本依赖。
 
-Build ID 是 32 位十六进制的固件唯一身份。91fc64cf7b2443eaa7fdbb6026112006 是当前 1.0.6 的 Build ID。
+PowerShell：
+python -m pip install -r .\boot\third_party\mcuboot-2.4.0\scripts\requirements.txt
+
+Git Bash：
+python -m pip install -r ./boot/third_party/mcuboot-2.4.0/scripts/requirements.txt
+
+Build ID 是 32 位十六进制的固件唯一身份。下方版本 1.0.6 和 Build ID 均为示例，执行时填写本次发布值。
 它不属于版本号、密钥、地址或 Git 提交号。不要从 git log 复制。
 每个新发布版本生成一个新的 Build ID。Git Bash：python -c "import secrets; print(secrets.token_hex(16))"
 每个新发布版本生成一个新的 Build ID。PowerShell：[guid]::NewGuid().ToString('N')

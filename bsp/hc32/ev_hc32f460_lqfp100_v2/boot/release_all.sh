@@ -53,7 +53,7 @@ build() {
   exit 1
 }
 
-python ./boot/prepare_mdk.py --build-id "$BUILD_ID" --public-key "$PUBLIC_KEY"
+python ./boot/prepare_mdk.py --check-mcuboot --build-id "$BUILD_ID" --public-key "$PUBLIC_KEY"
 build ntn-ota-bl2.uvprojx
 python ./boot/package_image.py extract-bl2
 python ./boot/prepare_mdk.py --bl2-bin ./build/ntn-ota/bl2.bin --watchdog

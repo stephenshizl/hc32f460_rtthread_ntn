@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from intelhex import IntelHex
-from prepare_mdk import GEN, MCUBOOT, layout_int
+from prepare_mdk import GEN, MCUBOOT, layout_int, require_mcuboot
 
 
 def extract(path, base, limit):
@@ -56,6 +56,7 @@ def main():
         return
     if not args.key or not args.public_key:
         parser.error("sign/provision require --key and --public-key")
+    require_mcuboot()
 
     app = extract(artifact("app"), primary + head, layout_int("NTN_OTA_APP_MAX"))
     check_vectors(app, primary + head)

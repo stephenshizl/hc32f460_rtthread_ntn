@@ -3,7 +3,16 @@ HC32F460 BL1 + BL2 + App 整机发布分步操作说明
 工作目录：
 F:\work-2026\work_code\rt-thread\bsp\hc32\ev_hc32f460_lqfp100_v2
 
-以下所有 Git Bash、PowerShell 和 Python 命令均在此目录执行。Build ID 生成命令本身可在任意目录运行，但发布操作统一在此目录完成。
+以上是本机示例路径。换机时进入克隆后的 bsp\hc32\ev_hc32f460_lqfp100_v2 目录执行以下命令。
+首次构建需要 Keil MDK、HC32F460 设备包和 Python。BL1 与 App 使用 ARM Compiler 5，BL2 使用 ARM Compiler 6。
+MCUboot 2.4.0 源码、imgtool 工具和许可证随 Git 检出，位置为 boot\third_party\mcuboot-2.4.0。
+用编译脚本实际调用的 Python 安装一次依赖。
+
+PowerShell：
+python -m pip install -r .\boot\third_party\mcuboot-2.4.0\scripts\requirements.txt
+
+Git Bash：
+python -m pip install -r ./boot/third_party/mcuboot-2.4.0/scripts/requirements.txt
 
 说明：三个 Keil 工程分别是 ntn-ota-bl1.uvprojx、ntn-ota-bl2.uvprojx、ntn-ota-app.uvprojx。
 project.uvprojx 是原始业务工程，不参与本整机安全启动发布。
@@ -16,15 +25,21 @@ python -c "import secrets; print(secrets.token_hex(16))"
 
 假设本次得到 Build ID：91fc64cf7b2443eaa7fdbb6026112006。以下全部替换成实际生成的值。
 Build ID 不是 git log 的提交号。它是用于固件运行身份确认的随机 16 字节值，每次发布都重新生成。
-生成命令每执行一次都会得到不同值。一次发布只生成一次，记录该值，并在第 2 步到第 8 步始终使用同一个值。
+生成命令每执行一次都会得到不同值。一次发布只生成并记录一个 Build ID。第 2 步将它写入 App 的编译头文件，第 7 步编入 App，第 8 步写入发布清单。
 
 2. 在编译前生成本次 App 和 BL2 配置。Git Bash：
-python ./boot/prepare_mdk.py --build-id 91fc64cf7b2443eaa7fdbb6026112006 --public-key ./build/ntn-ota/dev-public.pem
+python ./boot/prepare_mdk.py --check-mcuboot --build-id 91fc64cf7b2443eaa7fdbb6026112006 --public-key ./build/ntn-ota/dev-public.pem
 
 2. PowerShell：
-python .\boot\prepare_mdk.py --build-id 91fc64cf7b2443eaa7fdbb6026112006 --public-key .\build\ntn-ota\dev-public.pem
+python .\boot\prepare_mdk.py --check-mcuboot --build-id 91fc64cf7b2443eaa7fdbb6026112006 --public-key .\build\ntn-ota\dev-public.pem
+
+输入为本次 Build ID 和 BL2 用来验证 App 签名的 P-256 公钥。
+--check-mcuboot 检查仓库中的依赖文件，然后继续生成工程配置。BL2 编译和 App 签名均从该固定目录取用 MCUboot。
+生成 build\ntn-ota\ota_build_id.h、build\ntn-ota\ota_boot_key.c，重新生成 BSP 根目录的 ntn-ota-app.uvprojx 和 ntn-ota-bl2.uvprojx。这些文件供后续 Keil 编译。
 
 3. 在 Keil 打开 ntn-ota-bl2.uvprojx，点击 Project -> Rebuild all target files。确认日志为 0 Error(s)。
+生成 build\ntn-ota\bl2\ntn-ota-bl2.axf（Keil 链接和调试文件）及 build\ntn-ota\bl2\ntn-ota-bl2.hex（带烧写地址的 BL2 编译镜像，起始地址 0x00004000）。
+第 4 步和第 8 步均读取本次编译生成的 ntn-ota-bl2.hex。
 
 4. 从已编译 BL2 提取准确二进制。Git Bash：
 python ./boot/package_image.py extract-bl2
@@ -32,15 +47,24 @@ python ./boot/package_image.py extract-bl2
 4. PowerShell：
 python .\boot\package_image.py extract-bl2
 
+输入为第 3 步的 build\ntn-ota\bl2\ntn-ota-bl2.hex。脚本检查 BL2 地址范围和启动向量，提取从 0x00004000 到 HEX 最后一个有效地址的镜像字节，生成不带地址记录的 build\ntn-ota\bl2.bin。
+bl2.bin 供第 5 步计算摘要。完整 112 KiB 的 BL2 槽位填充在第 5 步计算摘要和第 8 步打包时分别处理。
+
 5. 生成 BL1 对本次 BL2 的 SHA-256 信任摘要。Git Bash：
 python ./boot/prepare_mdk.py --bl2-bin ./build/ntn-ota/bl2.bin --watchdog
 
 5. PowerShell：
 python .\boot\prepare_mdk.py --bl2-bin .\build\ntn-ota\bl2.bin --watchdog
 
+输入为第 4 步的 bl2.bin。脚本按 0xFF 补齐到 BL2 槽位的 112 KiB 后计算 SHA-256，将摘要写入 build\ntn-ota\ota_bl2_digest.h，并生成 BSP 根目录的 ntn-ota-bl1.uvprojx。--watchdog 选用 L0 打包要求的 BL1 ICG 看门狗配置。
+
 6. 在 Keil 打开 ntn-ota-bl1.uvprojx，点击 Project -> Rebuild all target files。确认日志为 0 Error(s)。
+生成 build\ntn-ota\bl1\ntn-ota-bl1.axf（Keil 链接和调试文件）及 build\ntn-ota\bl1\ntn-ota-bl1.hex（带烧写地址的 BL1 编译镜像，起始地址 0x00000000，包含 ICG 和第 5 步生成的 BL2 摘要）。
+第 8 步读取 ntn-ota-bl1.hex，并确认其中的摘要能够授权本次 BL2。
 
 7. 在 Keil 打开 ntn-ota-app.uvprojx，点击 Project -> Rebuild all target files。确认日志为 0 Error(s)。
+生成 build\ntn-ota\app\ntn-ota-app.axf（Keil 链接和调试文件）及 build\ntn-ota\app\ntn-ota-app.hex（未签名的 App 编译镜像，App 正文起始地址 0x00020400）。
+第 8 步读取 ntn-ota-app.hex，加入镜像头并签名，生成可发布的 App。单独烧写 App 按第 10.2 步选用 flash-primary.hex。
 
 8. 签名并打包整机发布物。Git Bash：
 python ./boot/package_image.py provision --version 1.0.6 --key ./build/ntn-ota/dev-private.pem --public-key ./build/ntn-ota/dev-public.pem
@@ -48,21 +72,35 @@ python ./boot/package_image.py provision --version 1.0.6 --key ./build/ntn-ota/d
 8. PowerShell：
 python .\boot\package_image.py provision --version 1.0.6 --key .\build\ntn-ota\dev-private.pem --public-key .\build\ntn-ota\dev-public.pem
 
-9. 确认以下文件生成：
-build\ntn-ota\ntn-ota-l0.hex
-build\ntn-ota\app.signed.bin
-build\ntn-ota\app.confirmed.bin
-build\ntn-ota\factory.signed.bin
-build\ntn-ota\ntn-ota-l0.json
+输入为第 3、6、7 步的三份 Keil 编译 HEX、本次发布版本号、签名私钥和匹配的公钥。命令中的 1.0.6 为示例，执行时填写实际版本。
+App 处理顺序为 ntn-ota-app.hex -> app-body.bin -> app.signed.bin -> app.confirmed.bin。脚本先提取 App 正文，再加 MCUboot 镜像头、签名并验签，最后补齐整个主槽并写入确认标记。
+整机镜像将 BL1、补齐到 112 KiB 的 BL2 和 app.confirmed.bin 按各自地址合并，同时导出每个区域的独立烧写 HEX。脚本也核对 BL1 内的 BL2 摘要、BL2 内的 App 验签公钥。
+
+9. 确认 build\ntn-ota\ 下的产物与用途：
+  ntn-ota-l0.hex     整机烧写文件，包含 BL1、BL2 和已确认的 App 主槽。
+  flash-bl1.hex      BL1 独立烧写文件，包含 ICG。
+  flash-bl2.hex      BL2 独立烧写文件，含参与 BL1 摘要计算的尾部填充。
+  flash-primary.hex  App 独立烧写文件，将 app.confirmed.bin 放到 App 主槽地址后导出，供 SWD 烧写。
+  app-body.bin       从 App 编译 HEX 提取的正文，供签名步骤使用。
+  app.signed.bin     带镜像头和签名的紧凑 App，供网页或 RS232 升级。
+  app.confirmed.bin  已签名并写入确认标记的完整 App 主槽，供生成烧写 HEX。
+  factory.signed.bin 与 app.signed.bin 字节相同，供外挂 NOR 工厂恢复分区。
+  ntn-ota-l0.json    发布清单，记录版本、Build ID、各段地址、大小和 SHA-256。
+同时生成 flash.uvprojx、flash.uvoptx、download-ALL.cmd、download-BL1.cmd、download-BL2.cmd、download-APP.cmd 及工位 Python 脚本。每个下载脚本绑定对应 HEX 的 SHA-256。
 
 10. 工厂 J-Flash 下载使用 build\ntn-ota\ntn-ota-l0.hex。它一次烧录 BL1、BL2 和已确认 App。
 
 10.1 Keil 也可使用 build\ntn-ota\flash.uvprojx。打开工程后，在顶部 Target 下拉框选择 ALL，点击 Flash -> Download。
 ALL 调用 download-ALL.cmd，使用 ntn-ota-l0.hex 写入并回读校验 BL1、BL2、已确认 App。
-APP 调用 flash-primary.hex，只写已确认 App；BL1 和 BL2 Target 只写相应 Bootloader。
+BL1 和 BL2 Target 分别烧写相应的 Bootloader。
 flash.uvprojx、download-*.cmd、flash_station.py、ntn-ota-l0.hex 和 flash-*.hex 必须保持在 build\ntn-ota 同一目录。
 
-11. 网页或 RS232 升级使用 build\ntn-ota\app.signed.bin。
+10.2 flash-primary.hex 可以单独烧写 App。
+文件为 build\ntn-ota\flash-primary.hex，含 MCUboot 镜像头、已签名的 App 和确认标记。烧写范围是 MCU 片内 App 主槽 0x00020000–0x0007DFFF，共 376 KiB。
+Keil 中打开 build\ntn-ota\flash.uvprojx，选择 Target APP 后点击 Flash -> Download。该目标调用 download-APP.cmd，对 flash-primary.hex 校验哈希并烧写、回读 App 主槽。也可直接运行同一次发布生成的 download-APP.cmd。
+单独烧写的前提是板上已有可工作的 BL1、BL2，且与该 App 的分区布局、Boot ABI 和验签公钥兼容。使用其他 SWD 工具时，按 HEX 自带地址烧写，擦除范围选择 App 主槽所涉及的扇区。空片首装或须同步更新 Bootloader 时使用第 10 步的整机包。
+
+11. 网页或 RS232 升级使用 build\ntn-ota\app.signed.bin。板上 Bootloader 负责将签名 App 写入并验证。
 
 12. 当前 factory.signed.bin 不需要 J-Flash 写入 MCU 片内。它是预留给外挂 NOR factory 分区 0x080000 的恢复副本，待外挂 NOR 工装完成后再使用。
 
@@ -80,5 +118,6 @@ New-Item -ItemType Directory -Force F:\secure-signing | Out-Null; openssl ecpara
 
 17. 第 8 步正式签名时，将 key 改成 F:\secure-signing\ntn-prod-private.pem，将 public-key 改成 F:\secure-signing\ntn-prod-public.pem。
 
-18. 一键脚本默认 Keil 路径：Git Bash 为 /d/soft/codeSoft/Keil_v5/UV4/UV4.exe；PowerShell 为 D:\soft\codeSoft\Keil_v5\UV4\UV4.exe。
-Keil 路径不同：Git Bash 命令末尾增加 --uv4 /d/实际目录/UV4.exe；PowerShell 命令末尾增加 -Uv4 F:\实际目录\UV4.exe。
+18. 一键脚本的 Keil 路径参数。
+PowerShell 的 boot\release_all.ps1 默认使用 D:\soft\codeSoft\Keil_v5\UV4\UV4.exe。换目录时传入 -Uv4 'F:\实际目录\UV4.exe'。
+Git Bash 的 boot/release_all.sh 默认使用 /d/soft/codeSoft/Keil_v5/UV4/UV4.exe。换目录时传入 --uv4 '/f/实际目录/UV4.exe'。
