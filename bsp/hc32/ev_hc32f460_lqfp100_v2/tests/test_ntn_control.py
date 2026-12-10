@@ -10,7 +10,7 @@ BSP = Path(__file__).resolve().parents[1]
 
 
 def function(source, name):
-    match = re.search(r"(?m)^(?:static\s+)?[\w*]+\s+" + name +
+    match = re.search(r"(?m)^(?:static\s+)?(?:const\s+)?\w+(?:\s+\*|\s*\*|\s)+" + name +
                       r"\([^;{]*\)\s*\{", source)
     if not match:
         raise AssertionError(f"Missing production function: {name}")
@@ -71,6 +71,7 @@ static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *bytes, rt_size_t length)
 #define LOG_W(...) ((void)0)
 #define rt_strcmp strcmp
 #define rt_strncmp strncmp
+#define rt_strstr strstr
 #define rt_strlen strlen
 #define rt_memcpy memcpy
 #define rt_kprintf printf
@@ -82,6 +83,8 @@ static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *bytes, rt_size_t length)
 #define NTN_RST_PIN 2
 #define NTN_PWR_EN_PIN 3
 #define PA_PWREN_PIN 4
+#define RNSS_PWR_EN_PIN 5
+#define BT_PWR_EN_PIN 6
 #define PIN_LOW 0
 #define PIN_HIGH 1
 #define PIN_MODE_OUTPUT 1
@@ -94,7 +97,29 @@ static rt_bool_t _inited = RT_TRUE, _cmd_waiting, _cmd_final_received;
 static rt_uint32_t _ntn_boot_count;
 static rt_bool_t _cmd_resp_truncated, _cmd_expect_reboot, _result_line_overflow;
 static rt_bool_t _cmd_recovery_required, _pc_command_active, _at_discarding;
-static rt_bool_t _at_timeout_pending, _ntn_power_state;
+static rt_bool_t _at_timeout_pending, _ntn_power_state = RT_TRUE, _bt_power_state = RT_TRUE, _rnss_power_state = RT_TRUE;
+static rt_bool_t _debug_locked;
+static rt_uint32_t _ntn_power_gen;
+static rt_bool_t hw_power_ntn_get(void) { return _ntn_power_state; }
+static rt_bool_t hw_power_bt_get(void) { return _bt_power_state; }
+static rt_bool_t hw_power_rnss_get(void) { return _rnss_power_state; }
+static void hw_power_bt_set(rt_bool_t on) { _bt_power_state = on; }
+static int hw_ntn_status_get(void) { return _ntn_power_state; }
+static rt_err_t gnss_power_set(rt_bool_t on) { _rnss_power_state = on; return RT_EOK; }
+static rt_err_t ntn_power_set_checked(rt_bool_t on) {
+    if (upgrade_busy || _upgrade_uart || recovery_pending || _debug_locked) return -RT_EBUSY;
+    _ntn_power_gen++;
+    _ntn_power_state = on;
+    return RT_EOK;
+}
+typedef struct {
+    rt_bool_t sfud_ready, fal_ready, size_known;
+    char chip_name[32];
+    rt_uint8_t mf_id, type_id, cap_id;
+    rt_uint32_t size_bytes, sector_bytes;
+} app_flash_info_t;
+static app_flash_info_t stub_flash_info = { 1, 1, 1, "BY25Q64ES", 0x68, 0x40, 0x17, 8388608U, 4096U };
+static void app_flash_get_info(app_flash_info_t *info) { *info = stub_flash_info; }
 static rt_bool_t _modem_sleeping, _debug_locked, _bridge_active = 1;
 static rt_tick_t _debug_lock_deadline, _pc_command_deadline;
 static void (*_raw_rx_handler)(const rt_uint8_t *, rt_size_t, rt_bool_t);
@@ -104,7 +129,7 @@ static rt_size_t _cur_resp_sz, _cur_resp_idx, _result_line_len, _at_line_len;
 static rt_tick_t _at_line_start_tick, _at_last_byte_tick, now, late_at;
 static rt_err_t _cmd_status;
 static int isr, reply, sent_commands, late_pending, pc_writes, reset_writes;
-static int pins[5], writes[16], write_count, boot_at_reset;
+static int pins[8], writes[16], write_count, boot_at_reset;
 static unsigned write_times[16];
 static int wake_response, reject_cmd_lock, rx_test;
 static char uart_tx[2048], pc_rx[2048], last_pc_error[128], _local_response[2048];
@@ -116,14 +141,23 @@ static int cpu_resets, rtt_reset;
 static char s_command[384], s_local_response[2048];
 #define CTRL2_TYPE_LOCAL_FINAL 1
 static rt_bool_t handle_reboot(const char *, char *, rt_size_t, mcu_cmd_action_t *);
+static rt_bool_t handle_flash_info(const char *, char *, rt_size_t);
+static rt_bool_t handle_module_power(const char *, char *, rt_size_t, mcu_cmd_channel_t);
 void mcu_local_cmd_apply_reboot(const mcu_cmd_action_t *);
-static int mcu_local_cmd_execute(const rt_uint8_t *s, rt_size_t n, char *r,
-                                rt_size_t size, mcu_cmd_action_t *action) {
+static int mcu_local_cmd_execute_ex(const rt_uint8_t *s, rt_size_t n, char *r,
+                                    rt_size_t size, mcu_cmd_action_t *action,
+                                    mcu_cmd_channel_t channel) {
     char command[384];
     if (n >= sizeof(command)) return 0;
     memcpy(command, s, n); command[n] = 0;
     action->type = MCU_CMD_ACTION_NONE;
-    return handle_reboot(command, r, size, action);
+    return handle_reboot(command, r, size, action) ||
+           handle_flash_info(command, r, size) ||
+           handle_module_power(command, r, size, channel);
+}
+static int mcu_local_cmd_execute(const rt_uint8_t *s, rt_size_t n, char *r,
+                                rt_size_t size, mcu_cmd_action_t *action) {
+    return mcu_local_cmd_execute_ex(s, n, r, size, action, MCU_CMD_CHANNEL_RS232);
 }
 static void mcu_local_cmd_complete_baud(rt_uint32_t baud, rt_bool_t ready, char *out, rt_size_t size)
 { (void)baud; (void)ready; (void)out; (void)size; }
@@ -226,6 +260,7 @@ static void reset_state(void) {
     cpu_resets = rtt_reset = 0;
     wake_response = reject_cmd_lock = rx_test = 0;
     _upgrade_uart = upgrade_busy = recovery_pending = 0;
+    _ntn_power_state = _bt_power_state = _rnss_power_state = 1;
     uart_tx_len = pc_rx_len = rx_pos = 0;
     uart_tx[0] = pc_rx[0] = last_pc_error[0] = 0;
 }
@@ -267,11 +302,11 @@ int main(void) {
     assert(ntn_exec_cmd("ATI", response, sizeof(response), 3000) == RT_EOK);
     if (_modem_sleeping || sent_commands != 1 || pins[NTN_WAKEUP_PIN] != PIN_LOW) { fprintf(stderr, "FAIL: automatic client did not wake modem before TX\n"); return 42; }
     reset_state(); feed("\r\nENTER DEEPSLEEP\r\n"); wake_response = 1; reply = 1; _debug_locked = 1; _debug_lock_deadline = 60000;
-    assert(ntn_exec_cmd_internal("ATI", response, sizeof(response), 3000, RT_TRUE) == RT_EOK);
+    assert(ntn_exec_cmd_internal("ATI", response, sizeof(response), 3000, RT_TRUE, RT_FALSE, 0U) == RT_EOK);
     if (_modem_sleeping || sent_commands != 1 || strcmp(uart_tx, "ATI\r")) { fprintf(stderr, "FAIL: debug client did not wake modem before TX\n"); return 42; }
     /* Unknown-result protection still forbids a new wake/probe/command. */
     reset_state(); _cmd_recovery_required = 1; _modem_sleeping = 1; _debug_locked = 1; _debug_lock_deadline = 60000;
-    assert(ntn_exec_cmd_internal("ATI", response, sizeof(response), 3000, RT_TRUE) == -RT_ETIMEOUT);
+    assert(ntn_exec_cmd_internal("ATI", response, sizeof(response), 3000, RT_TRUE, RT_FALSE, 0U) == -RT_ETIMEOUT);
     assert(sent_commands == 0 && write_count == 0);
 
     /* Streaming debug callers must preserve a long response's terminal OK. */
@@ -384,6 +419,37 @@ int main(void) {
     hw_ntn_start_mode(0); assert(reset_writes == 4 && boot_at_reset == PIN_LOW);
     reset_state(); { char *args[] = {"power_wakeup_ntn", "pulse_low", "-1"};
         assert(power_wakeup_ntn(3, args) == -RT_EINVAL && write_count == 0); }
+
+    /* New AT+MCUFLASH and AT+MCUPWR regressions (mode 0, mode 1, BLE, strict state, off passthrough). */
+    reset_state();
+    {
+        char big_resp[512];
+        mcu_cmd_action_t act;
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASH?", 12, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(big_resp, "\"jedec\":\"684017\"") && strstr(big_resp, "\"size_bytes\":8388608"));
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR?", 10, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_BLE));
+        assert(strstr(big_resp, "\"bt\":1,\"gps\":1,\"ntn\":1"));
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=BT,0", 13, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_BLE));
+        assert(strstr(big_resp, "+MCUERROR:5") && _bt_power_state == 1);
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=BT,00", 15, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(big_resp, "+MCUERROR:1") && _bt_power_state == 1);
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=NTN, 0", 16, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(big_resp, "+MCUERROR:1") && _ntn_power_state == 1);
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=GPS,-0", 16, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(big_resp, "+MCUERROR:1") && _rnss_power_state == 1);
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUPWR=WIFI,1", 16, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(big_resp, "+MCUERROR:1"));
+        assert(!mcu_local_cmd_execute_ex((const rt_uint8_t *)"at+mcupwr?", 10, big_resp, sizeof(big_resp), &act, MCU_CMD_CHANNEL_RS232));
+    }
+    /* Mode 0 passthrough when NTN is powered off must fail immediately without _pc_command_active. */
+    reset_state();
+    at_line_dispatch((const rt_uint8_t *)"AT+MCUPWR=NTN,0", 15);
+    assert(_ntn_power_state == 0 && strstr(last_pc_error, "APPLIED"));
+    at_line_dispatch((const rt_uint8_t *)"AT", 2);
+    assert(sent_commands == 0 && !_pc_command_active && strstr(last_pc_error, "+MCUERROR:5"));
+    at_line_dispatch((const rt_uint8_t *)"AT+MCUPWR=NTN,1", 15);
+    assert(_ntn_power_state == 1 && strstr(last_pc_error, "APPLIED"));
+
     puts("NTN control regressions passed");
     return 0;
 }
@@ -403,7 +469,7 @@ def main():
     header = (BSP / "applications/mcu_local_cmd.h").read_text(encoding="utf-8")
     action_types = header[header.index("typedef enum"):header.index("/*\n * Execute")]
     code = "#include <stdint.h>\ntypedef uint32_t rt_uint32_t;\n" + action_types + STUBS
-    code += function(local, "cmd_error") + function(local, "handle_reboot") + function(local, "mcu_local_cmd_apply_reboot")
+    code += function(local, "cmd_error") + function(local, "cmd_is_query") + function(local, "cmd_set_value") + function(local, "handle_flash_info") + function(local, "handle_module_power") + function(local, "handle_reboot") + function(local, "mcu_local_cmd_apply_reboot")
     code += function(router, "maint_local_command")
     code += "\n".join(function(ble, n) for n in (
         "ctrl2_trim_line", "ctrl2_is_printable", "ctrl2_handle_local"))

@@ -70,6 +70,7 @@ static rt_size_t                _cmd_resp_size      = 0U;
 static rt_size_t                _cmd_resp_index     = 0U;
 static volatile rt_bool_t       _configured        = RT_FALSE;
 static volatile rt_bool_t       _cfg_pending       = RT_FALSE;
+static volatile rt_bool_t       _rx_accepting      = RT_TRUE;
 static volatile rt_uint32_t     _power_gen         = 0U;
 
 /* UM220-IV-M protocol bodies. Checksums are generated when commands are sent. */
@@ -496,7 +497,7 @@ static nmea_res_t nmea_parse_rmc(const nmea_field_t *fields, rt_uint8_t field_co
 
     /* Update shared data under mutex */
     rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
-    if (hw_power_rnss_get() && gen == _power_gen)
+    if (hw_power_rnss_get() && _rx_accepting && gen == _power_gen)
     {
         _gnss_data.hour   = hour;
         _gnss_data.minute = minute;
@@ -597,7 +598,7 @@ static nmea_res_t nmea_parse_gga(const nmea_field_t *fields, rt_uint8_t field_co
 
     /* Update shared data under mutex */
     rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
-    if (hw_power_rnss_get() && gen == _power_gen)
+    if (hw_power_rnss_get() && _rx_accepting && gen == _power_gen)
     {
         _gnss_data.hour        = hour;
         _gnss_data.minute      = minute;
@@ -780,8 +781,9 @@ static void gnss_command_process_line(const char *line, rt_uint16_t length)
     }
 }
 
-static rt_err_t gnss_exec_body(const char *body, char *response,
-                               rt_size_t response_size, rt_uint32_t timeout_ms)
+static rt_err_t gnss_exec_body_gen(const char *body, char *response,
+                                   rt_size_t response_size, rt_uint32_t timeout_ms,
+                                   rt_bool_t check_gen, rt_uint32_t expected_gen)
 {
     char frame[GNSS_CFG_CMD_MAX_SZ];
     rt_uint8_t checksum = 0U;
@@ -801,6 +803,11 @@ static rt_err_t gnss_exec_body(const char *body, char *response,
     }
     if (rt_mutex_take(&_mutex_cmd, rt_tick_from_millisecond(timeout_ms + 500U)) != RT_EOK)
     {
+        return -RT_EBUSY;
+    }
+    if (!hw_power_rnss_get() || (check_gen && expected_gen != _power_gen))
+    {
+        rt_mutex_release(&_mutex_cmd);
         return -RT_EBUSY;
     }
 
@@ -853,6 +860,12 @@ static rt_err_t gnss_exec_body(const char *body, char *response,
     return result;
 }
 
+static rt_err_t gnss_exec_body(const char *body, char *response,
+                               rt_size_t response_size, rt_uint32_t timeout_ms)
+{
+    return gnss_exec_body_gen(body, response, response_size, timeout_ms, RT_FALSE, 0U);
+}
+
 static rt_err_t gnss_configure_all_gen(rt_uint32_t cfg_gen)
 {
     char response[GNSS_CFG_RESP_MAX_SZ];
@@ -886,8 +899,9 @@ static rt_err_t gnss_configure_all_gen(rt_uint32_t cfg_gen)
             {
                 return -RT_EBUSY;
             }
-            result = gnss_exec_body(_gnss_cfg_bodies[i], response,
-                                    sizeof(response), GNSS_CFG_TIMEOUT_MS);
+            result = gnss_exec_body_gen(_gnss_cfg_bodies[i], response,
+                                        sizeof(response), GNSS_CFG_TIMEOUT_MS,
+                                        RT_TRUE, cfg_gen);
             if (result == RT_EOK)
             {
                 break;
@@ -911,7 +925,8 @@ static rt_err_t gnss_configure_all_gen(rt_uint32_t cfg_gen)
     {
         return -RT_EBUSY;
     }
-    result = gnss_exec_body("CFGSYS", response, sizeof(response), GNSS_CFG_TIMEOUT_MS);
+    result = gnss_exec_body_gen("CFGSYS", response, sizeof(response),
+                                GNSS_CFG_TIMEOUT_MS, RT_TRUE, cfg_gen);
     if (result == RT_EOK)
     {
         LOG_I("UM220 constellation readback: %s", response);
@@ -970,6 +985,7 @@ rt_err_t gnss_power_set(rt_bool_t on)
             return RT_EOK;
         }
         rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+        _rx_accepting = RT_FALSE;
         _power_gen++;
         _configured = RT_FALSE;
         _cfg_pending = RT_TRUE;
@@ -979,11 +995,16 @@ rt_err_t gnss_power_set(rt_bool_t on)
         gnss_drain_uart_rx();
         hw_power_rnss_set(RT_TRUE);
         gnss_drain_uart_rx();
+
+        rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+        _rx_accepting = RT_TRUE;
+        rt_mutex_release(&_mutex_data);
         rt_sem_release(&_sem_cfg);
     }
     else
     {
         rt_mutex_take(&_mutex_data, RT_WAITING_FOREVER);
+        _rx_accepting = RT_FALSE;
         _power_gen++;
         _configured = RT_FALSE;
         _cfg_pending = RT_FALSE;
@@ -1052,7 +1073,7 @@ static void gnss_rx_thread_entry(void *parameter)
 
     while (1)
     {
-        if (!hw_power_rnss_get())
+        if (!hw_power_rnss_get() || !_rx_accepting)
         {
             gnss_drain_uart_rx();
             line_len = 0U;
@@ -1064,7 +1085,7 @@ static void gnss_rx_thread_entry(void *parameter)
 
         while (rt_device_read(_gnss_dev, 0, &ch, 1) == 1)
         {
-            if (!hw_power_rnss_get())
+            if (!hw_power_rnss_get() || !_rx_accepting)
             {
                 gnss_drain_uart_rx();
                 line_len = 0U;
@@ -1098,7 +1119,7 @@ static void gnss_rx_thread_entry(void *parameter)
                 {
                     parse_len--;
                 }
-                if (parse_len > 0U && hw_power_rnss_get() && line_gen == _power_gen)
+                if (parse_len > 0U && hw_power_rnss_get() && _rx_accepting && line_gen == _power_gen)
                 {
                     line_buf[parse_len] = '\0';
                     if (gnss_line_is_navigation_nmea(line_buf, parse_len))

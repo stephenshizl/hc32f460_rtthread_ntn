@@ -415,6 +415,12 @@ static void at_line_dispatch(const rt_uint8_t *line, rt_size_t line_len)
         pc_rs232_send_str("\r\n+MCUERROR:6\r\nERROR\r\n");
         return;
     }
+    if (!hw_power_ntn_get())
+    {
+        rt_mutex_release(&_mutex_cmd);
+        pc_rs232_send_str("\r\n+MCUERROR:5\r\nERROR\r\n");
+        return;
+    }
     if (_upgrade_uart || ntn_upgrade_recovery_pending() || ntn_debug_lock_is_held())
     {
         rt_mutex_release(&_mutex_cmd);
@@ -895,7 +901,8 @@ static rt_err_t service_write_location(const gnss_data_t *fix, ntn_location_t *l
     location->altitude_mm = fix->altitude_mm;
     rt_snprintf(command, sizeof(command), "AT+LOCATION=0,%d,%d,%d",
                 (int)location->latitude_mdeg, (int)location->longitude_mdeg, (int)location->altitude_mm);
-    return ntn_exec_cmd(command, response, sizeof(response), 5000U);
+    return ntn_exec_cmd_gen(command, response, sizeof(response), 5000U,
+                            RT_TRUE, _service_active_gen);
 }
 
 static rt_err_t service_reboot_profile(char *response, rt_size_t size)
@@ -1198,15 +1205,24 @@ static void ntn_service_thread_entry(void *parameter)
         }
         else
         {
-            rt_uint32_t delay;
-            if (_service_fail_count < 4U) _service_fail_count++;
-            delay = service_retry_delay_ms(_service_fail_count);
-            _service_next_retry = rt_tick_get() + rt_tick_from_millisecond(delay);
             rt_mutex_take(&_service_lock, RT_WAITING_FOREVER);
-            _service_status.reconnect_count++;
-            rt_mutex_release(&_service_lock);
-            service_set_state(NTN_SERVICE_BACKOFF, result);
-            LOG_W("NTN setup failed (%d), retry in %u ms", result, delay);
+            if (hw_power_ntn_get() && _service_active_gen == _ntn_power_gen)
+            {
+                rt_uint32_t delay;
+                if (_service_fail_count < 4U) _service_fail_count++;
+                delay = service_retry_delay_ms(_service_fail_count);
+                _service_next_retry = rt_tick_get() + rt_tick_from_millisecond(delay);
+                _service_status.reconnect_count++;
+                _service_status.state = NTN_SERVICE_BACKOFF;
+                _service_status.last_error = result;
+                _service_status.send_ready = RT_FALSE;
+                rt_mutex_release(&_service_lock);
+                LOG_W("NTN setup failed (%d), retry in %u ms", result, delay);
+            }
+            else
+            {
+                rt_mutex_release(&_service_lock);
+            }
         }
     }
 }
@@ -1361,6 +1377,7 @@ static rt_err_t ntn_power_set_internal(rt_bool_t on, rt_int32_t lock_timeout_ms,
 
             rt_mutex_take(&_service_lock, RT_WAITING_FOREVER);
             _service_fail_count = 0U;
+            _service_next_retry = 0U;
             _service_status.send_ready = RT_FALSE;
             _service_status.reg_status = NTN_REG_UNKNOWN;
             _service_status.state = NTN_SERVICE_DISABLED;

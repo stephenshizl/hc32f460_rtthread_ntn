@@ -1195,10 +1195,14 @@ static rt_bool_t handle_module_power(const char *cmd, char *out, rt_size_t out_s
     }
     rt_memcpy(mod_name, value, mod_len);
     mod_name[mod_len] = '\0';
-    if (!parse_u32(comma + 1U, &state) || state > 1U)
     {
-        cmd_error(out, out_size, 1);
-        return RT_TRUE;
+        const char *state_str = comma + 1U;
+        if (!((state_str[0] == '0' || state_str[0] == '1') && state_str[1] == '\0'))
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        state = (rt_uint32_t)(state_str[0] - '0');
     }
     on = (state != 0U) ? RT_TRUE : RT_FALSE;
 
