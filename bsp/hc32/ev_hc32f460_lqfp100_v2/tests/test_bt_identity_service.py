@@ -30,10 +30,15 @@ struct rt_mutex {int locked;};
 #define rt_snprintf snprintf
 typedef struct {char ble_name[32],dev_sn[33];rt_uint8_t mode;} param_bt_config_t;
 static param_bt_config_t config={"NTN-Terminal","",1};
-static unsigned now=6000,writes,queries,revision_on_wire;static int fail_save,quiet=1,debug_lock,race;
+static unsigned now=6000,writes,queries,revision_on_wire;static int fail_save,quiet=1,debug_lock,race,suppress_imei;
+static int sim_ac63_mode; /* 0=manual reply, 1=new AC63 auto-reply, 2=old AC63 (ignores NTNL_INFO_EXT) */
+static unsigned char sim_conn_flags=2,sim_ae10[4]={0x5a,0xa5,0xc3,0x7e};
 static unsigned short wire_id;static unsigned char wire_kind;static char wire_name[32];
 static unsigned rt_tick_get(void) {return now;}
 static unsigned rt_tick_from_millisecond(unsigned v) {return v;}
+static void rt_thread_mdelay(unsigned ms) {now+=ms;}
+void bt_identity_link_reply(rt_uint16_t id,const rt_uint8_t *p,rt_uint16_t len);
+static void put32(rt_uint8_t *p,rt_uint32_t v);
 static int rt_mutex_init(struct rt_mutex *m,const char *n,int flags) {(void)n;(void)flags;m->locked=0;return 0;}
 #define RT_IPC_FLAG_PRIO 0
 static int rt_mutex_take(struct rt_mutex *m,int timeout) {(void)timeout;assert(!m->locked);m->locked=1;return 0;}
@@ -51,6 +56,14 @@ static size_t ble_management_send(unsigned char kind,unsigned short id,const voi
  const unsigned char *p=payload;wire_kind=kind;wire_id=id;
  if(len) {revision_on_wire=((unsigned)p[0]<<24)|((unsigned)p[1]<<16)|((unsigned)p[2]<<8)|p[3];
  memcpy(wire_name,p+4,len-4);wire_name[len-4]=0;}
+ if(sim_ac63_mode && (kind==16U || (kind==18U && sim_ac63_mode==1))) {
+  unsigned char rp[48];const char *nm=config.ble_name;unsigned n=(unsigned)strlen(nm);
+  rp[0]=0;rp[1]=sim_conn_flags;
+  rp[2]=0xc0;rp[3]=0xd7;rp[4]=0xfd;rp[5]=0x72;rp[6]=0xd9;rp[7]=0x98;
+  put32(rp+8,1U);rp[12]=(unsigned char)n;memcpy(rp+13,nm,n);
+  if(kind==18U){memcpy(rp+13+n,sim_ae10,4);bt_identity_link_reply(id,rp,(rt_uint16_t)(17+n));}
+  else bt_identity_link_reply(id,rp,(rt_uint16_t)(13+n));
+ }
  return len+1;
 }
 static int ntn_identity_query(const char *,char *,size_t);
@@ -59,6 +72,7 @@ CASES=r'''
 static int ntn_identity_query(const char *cmd,char *out,size_t capacity) {
  queries++;
  if(race){char result[640];race=0;bt_identity_command("AT+MCUBTNAME=RaceManual",result,sizeof(result));}
+ if(!strcmp(cmd,"AT+CGSN=1") && suppress_imei){snprintf(out,capacity,"ERROR\r\n");return -1;}
  snprintf(out,capacity,!strcmp(cmd,"AT+CGSN=0")?"+CGSN:yixing_249_005\r\nOK\r\n":"+CGSN:862130042600001\r\nOK\r\n");
  return 0;
 }
@@ -72,9 +86,11 @@ int main(void) {
  assert(bt_identity_init()==0);bt_identity_poll(scratch,sizeof(scratch));assert(wire_kind==NTNL_INFO);
  reply(0,0,"NTN-Terminal-98D972FDD7C0",wire_id);
  now+=2000;bt_identity_poll(scratch,sizeof(scratch));
- assert(!strcmp(config.ble_name,"NTN-Terminal-yixing_249_005") && wire_kind==NTNL_SET_NAME);
- reply(0,s_revision,wire_name,wire_id);assert(!strcmp(s_state,"APPLIED"));
- puts("PASS AUTO real SN, paired UART readback before APPLIED");
+ assert(!strcmp(config.ble_name,"NTN-Terminal-862130042600001") && strlen(config.ble_name)==28 && wire_kind==NTNL_SET_NAME);
+ reply(0,s_revision,wire_name,wire_id);assert(!strcmp(s_state,"APPLIED") && !strcmp(s_source,"IMEI"));
+ count=writes;assert(bt_identity_command("AT+MCUBTIDENT?",out,sizeof(out)) && writes==count);
+ assert(strstr(out,"\"applied\":\"NTN-Terminal-862130042600001\"") && strstr(out,"\"link_version\":1") && strstr(out,"\"connected\":false"));
+ puts("PASS AUTO default NTN IMEI (28B), paired UART readback and read-only MCUBTIDENT");
  assert(bt_identity_command("AT+MCUBTNAME=Manual_A",out,sizeof(out)));
  assert(config.mode==2 && !strcmp(s_source,"MANUAL") && !strcmp(s_state,"PENDING"));
  count=writes;rev=s_revision;bt_identity_command("AT+MCUBTNAME=Manual_A",out,sizeof(out));
@@ -95,15 +111,23 @@ int main(void) {
  bt_identity_command("AT+MCUBTNAME=AUTO",out,sizeof(out));assert(config.mode==2&&!strcmp(config.ble_name,"AUTO"));
  puts("PASS invalid names rejected; literal AUTO remains manual");
  bt_identity_command("AT+MCUBTNAMEAUTO",out,sizeof(out));assert(config.mode==1);
- assert(!strcmp(config.ble_name,"NTN-Terminal-yixing_249_005"));
- race=1;now+=2000;bt_identity_poll(scratch,sizeof(scratch));
+ assert(!strcmp(config.ble_name,"NTN-Terminal-862130042600001"));
+ race=1;bt_identity_sn_changed();now+=2000;bt_identity_poll(scratch,sizeof(scratch));
  assert(config.mode==2&&!strcmp(config.ble_name,"RaceManual"));
  puts("PASS old background identity result cannot override a manual request");
  strcpy(config.dev_sn,"TERM0001");bt_identity_command("AT+MCUBTNAMEAUTO",out,sizeof(out));
+ assert(!strcmp(config.ble_name,"NTN-Terminal-862130042600001") && !strcmp(s_source,"IMEI"));
+ /* Simulate boot before MS150 IMEI query completes: persisted IMEI name must not flap to dev_sn. */
+ s_imei[0]=0;suppress_imei=1;quiet=0;count=writes;
+ now+=2000;bt_identity_poll(scratch,sizeof(scratch));
+ assert(!strcmp(config.ble_name,"NTN-Terminal-862130042600001") && writes==count);
+ /* When no persisted IMEI name exists and IMEI is unavailable, fall back to terminal SN / long-SN MAC. */
+ strcpy(config.ble_name,"NTN-Terminal");bt_identity_command("AT+MCUBTNAMEAUTO",out,sizeof(out));
  assert(!strcmp(config.ble_name,"NTN-Terminal-TERM0001"));
  strcpy(config.dev_sn,"12345678901234567890123456789012");bt_identity_sn_changed();
  now+=2000;bt_identity_poll(scratch,sizeof(scratch));assert(strlen(config.ble_name)==31);
- assert(!strcmp(config.ble_name+19,"98D972FDD7C0"));puts("PASS terminal SN priority and long-SN MAC suffix");
+ assert(!strcmp(config.ble_name+19,"98D972FDD7C0"));
+ suppress_imei=0;quiet=1;puts("PASS NTN IMEI priority, zero-write boot preservation, and terminal SN fallback");
  config.dev_sn[0]=0;quiet=0;count=queries;bt_identity_sn_changed();now+=2000;
  bt_identity_poll(scratch,sizeof(scratch));assert(queries==count);quiet=1;
  debug_lock=1;bt_identity_sn_changed();now+=2000;bt_identity_poll(scratch,sizeof(scratch));assert(queries==count);debug_lock=0;
@@ -116,7 +140,38 @@ int main(void) {
  assert(!s_online && !s_actual[0] && !strcmp(s_state,"INVALID_MAC"));
  }
  puts("PASS invalid MAC never claims unique/applied identity");
- puts("All 11 production service groups passed");return 0;
+ {
+  /* New MCU + New AC63 (31B max name + 4B token), New MCU + Old AC63 fallback, wrong len/id, SPP token & disconnect zeroing */
+  strcpy(config.ble_name,"NTN-Terminal-123456789012345678");
+  sim_ac63_mode=1;sim_conn_flags=2;
+  assert(bt_identity_command("AT+MCUBTIDENT=POLL",out,sizeof(out)));
+  assert(strstr(out,"\"ae10_supported\":true") && strstr(out,"\"ae10\":\"5AA5C37E\"") && strstr(out,"\"conn_flags\":2"));
+  /*BLE rejects POLL; RS232 rejects MCUBTTOKEN; BLE accepts MCUBTTOKEN */
+  assert(bt_identity_command_ch("AT+MCUBTIDENT=POLL",out,sizeof(out),1) && strstr(out,"+MCUERROR:5"));
+  assert(bt_identity_command_ch("AT+MCUBTTOKEN=a1b2c3d4",out,sizeof(out),0) && strstr(out,"+MCUERROR:5"));
+  assert(bt_identity_command_ch("AT+MCUBTTOKEN=a1b2c3d4",out,sizeof(out),1) && strstr(out,"\"token\":\"A1B2C3D4\""));
+  assert(bt_identity_command("AT+MCUBTIDENT?",out,sizeof(out)) && strstr(out,"\"ctrl_token\":\"A1B2C3D4\""));
+  /* Unrequested 4B extension on legacy NTNL_INFO or wrong ID must be ignored */
+  sim_ac63_mode=0;bt_identity_poll(scratch,sizeof(scratch));
+  {
+   unsigned char ext_unreq[32]={0};ext_unreq[1]=2;ext_unreq[2]=1;ext_unreq[12]=4;memcpy(ext_unreq+13,"TEST\x11\x22\x33\x44",8);
+   bt_identity_link_reply(wire_id,ext_unreq,21);
+   assert(s_waiting==wire_id); /* Ignored because s_waiting_ext was false */
+   bt_identity_link_reply((rt_uint16_t)(wire_id+1),ext_unreq,17);
+   assert(s_waiting==wire_id); /* Ignored wrong ID */
+  }
+  /* Disconnect clears ae10 and ctrl_token */
+  sim_ac63_mode=1;sim_conn_flags=0;
+  assert(bt_identity_command("AT+MCUBTIDENT=POLL",out,sizeof(out)));
+  assert(strstr(out,"\"ae10\":\"00000000\"") && strstr(out,"\"ctrl_token\":\"\""));
+  /* New MCU + Old AC63: ignores NTNL_INFO_EXT, falls back to NTNL_INFO so link stays online & reports ae10_supported:false */
+  sim_ac63_mode=2;sim_conn_flags=2;
+  assert(bt_identity_command("AT+MCUBTIDENT=POLL",out,sizeof(out)));
+  assert(strstr(out,"\"link_version\":1") && strstr(out,"\"ae10_supported\":false") && strstr(out,"\"ae10\":\"\""));
+  sim_ac63_mode=0;
+ }
+ puts("PASS 4-way MCU/AC63 token protocol, 31B+4B bounds, SPP token channel guard, and Old-AC63 fallback");
+ puts("All 12 production service groups passed");return 0;
 }
 '''
 def main():

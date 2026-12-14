@@ -54,6 +54,29 @@ typedef struct
  */
 void app_flash_get_info(app_flash_info_t *info);
 
+typedef struct
+{
+    rt_bool_t ok;
+    rt_bool_t neighbor64_ok;
+    const char *stage;
+    rt_uint32_t part_offset;
+    rt_uint32_t phys_addr;
+    rt_uint32_t verify_bytes;
+    rt_uint32_t blank_bytes;
+    rt_uint32_t elapsed_ms;
+    rt_int32_t err_code;
+} app_flash_rw_test_t;
+
+rt_bool_t app_flash_op_try_acquire(void);
+void app_flash_op_release(void);
+rt_bool_t app_flash_op_is_busy(void);
+void app_flash_get_last_test(app_flash_rw_test_t *out, rt_bool_t *out_ran);
+
+/**
+ * @brief Non-destructive 64-byte erase/write/read/cleanup verification on top sector of ntn_spare
+ */
+rt_err_t app_flash_test_spare_top64(app_flash_rw_test_t *out);
+
 #ifdef __cplusplus
 }
 #endif

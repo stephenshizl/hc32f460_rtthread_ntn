@@ -14,6 +14,7 @@
 #include <fal.h>
 #include "board_config.h"
 #include "ntn_stage_layout.h"
+#include <rthw.h>
 
 #ifdef DBG_TAG
 #undef DBG_TAG
@@ -36,6 +37,11 @@ static rt_bool_t s_flash_init_ok = RT_FALSE;
 static rt_size_t s_ntn_stage_capacity;
 static rt_bool_t s_jedec_valid = RT_FALSE;
 static rt_uint8_t s_jedec_id[3];
+static volatile rt_bool_t s_flash_op_busy = RT_FALSE;
+static rt_bool_t s_last_test_ran = RT_FALSE;
+static app_flash_rw_test_t s_last_test_result;
+
+static rt_bool_t flash_ntn_stage_valid(sfud_flash_t flash);
 
 #define NTN_STAGE_EXPECTED(name, offset, size) { name, offset, size },
 static const struct
@@ -153,6 +159,237 @@ void app_flash_get_info(app_flash_info_t *info)
         rt_strncpy(info->chip_name, "UNKNOWN", sizeof(info->chip_name) - 1U);
         info->chip_name[sizeof(info->chip_name) - 1U] = '\0';
     }
+}
+
+rt_bool_t app_flash_op_try_acquire(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (s_flash_op_busy)
+    {
+        rt_hw_interrupt_enable(level);
+        return RT_FALSE;
+    }
+    s_flash_op_busy = RT_TRUE;
+    rt_hw_interrupt_enable(level);
+    return RT_TRUE;
+}
+
+void app_flash_op_release(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    s_flash_op_busy = RT_FALSE;
+    rt_hw_interrupt_enable(level);
+}
+
+rt_bool_t app_flash_op_is_busy(void)
+{
+    return s_flash_op_busy;
+}
+
+void app_flash_get_last_test(app_flash_rw_test_t *out, rt_bool_t *out_ran)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    if (out != RT_NULL)
+    {
+        *out = s_last_test_result;
+    }
+    if (out_ran != RT_NULL)
+    {
+        *out_ran = s_last_test_ran;
+    }
+    rt_hw_interrupt_enable(level);
+}
+
+static rt_bool_t flash_spare_contract_ok(const struct fal_partition *part)
+{
+    sfud_flash_t sfud_dev;
+
+    if (part == RT_NULL ||
+        part->offset != 0x00519000L ||
+        part->len != 0x002E7000UL ||
+        rt_strcmp(part->flash_name, FAL_USING_NOR_FLASH_DEV_NAME) != 0)
+    {
+        return RT_FALSE;
+    }
+    sfud_dev = rt_device_find(FAL_USING_NOR_FLASH_DEV_NAME) != RT_NULL ?
+               rt_sfud_flash_find_by_dev_name(FAL_USING_NOR_FLASH_DEV_NAME) : RT_NULL;
+    return flash_ntn_stage_valid(sfud_dev);
+}
+
+static rt_uint32_t flash_hash64(const rt_uint8_t *buf)
+{
+    rt_uint32_t h = 2166136261UL;
+    rt_size_t i;
+    for (i = 0U; i < 64U; i++)
+    {
+        h ^= (rt_uint32_t)buf[i];
+        h *= 16777619UL;
+    }
+    return h;
+}
+
+rt_err_t app_flash_test_spare_top64(app_flash_rw_test_t *out)
+{
+    const struct fal_partition *part;
+    rt_uint8_t pat[64];
+    rt_uint8_t rb[64];
+    rt_uint32_t sec_off;
+    rt_uint32_t chunk_off;
+    rt_uint32_t neighbor_before;
+    rt_tick_t t0;
+    rt_uint8_t seed;
+    rt_size_t i;
+    int ret;
+
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+    rt_memset(out, 0, sizeof(*out));
+    out->stage = "INIT";
+    t0 = rt_tick_get();
+
+    part = app_flash_get_partition("ntn_spare");
+    if (!flash_spare_contract_ok(part))
+    {
+        out->stage = "GEOMETRY_GUARD";
+        out->err_code = -RT_ENOSYS;
+        goto __test_done;
+    }
+
+    sec_off = (rt_uint32_t)(part->len - NTN_STAGE_SECTOR_SIZE);
+    out->part_offset = sec_off;
+    out->phys_addr = (rt_uint32_t)part->offset + sec_off;
+    out->verify_bytes = (rt_uint32_t)sizeof(pat);
+    if (sec_off != 0x002E6000UL || out->phys_addr != 0x007FF000UL || sec_off < 64U)
+    {
+        out->stage = "GEOMETRY_GUARD";
+        out->err_code = -RT_EINVAL;
+        goto __test_done;
+    }
+
+    rt_memset(rb, 0x00, sizeof(rb));
+    ret = fal_partition_read(part, (long)(sec_off - 64U), rb, sizeof(rb));
+    if (ret != (int)sizeof(rb))
+    {
+        out->stage = "NEIGHBOR_READ";
+        out->err_code = (ret < 0) ? ret : -RT_EIO;
+        goto __test_done;
+    }
+    neighbor_before = flash_hash64(rb);
+
+    ret = fal_partition_erase(part, (long)sec_off, NTN_STAGE_SECTOR_SIZE);
+    if (ret < 0)
+    {
+        out->stage = "ERASE";
+        out->err_code = ret;
+        goto __test_done;
+    }
+
+    for (chunk_off = 0U; chunk_off < NTN_STAGE_SECTOR_SIZE; chunk_off += (rt_uint32_t)sizeof(rb))
+    {
+        rt_memset(rb, 0x00, sizeof(rb));
+        ret = fal_partition_read(part, (long)(sec_off + chunk_off), rb, sizeof(rb));
+        if (ret != (int)sizeof(rb))
+        {
+            out->stage = "ERASE_READ";
+            out->err_code = (ret < 0) ? ret : -RT_EIO;
+            goto __test_done;
+        }
+        for (i = 0U; i < sizeof(rb); i++)
+        {
+            if (rb[i] != 0xFFU)
+            {
+                out->stage = "ERASE_BLANK";
+                out->err_code = -RT_EIO;
+                goto __test_done;
+            }
+        }
+    }
+
+    seed = (rt_uint8_t)((t0 & 0xFFU) ^ 0x5CU);
+    if (seed == 0U || seed == 0xFFU)
+    {
+        seed = 0x3AU;
+    }
+    for (i = 0U; i < sizeof(pat); i++)
+    {
+        pat[i] = (rt_uint8_t)((((i & 1U) != 0U) ? 0x5AU : 0xA5U) ^
+                              (rt_uint8_t)(i * 3U) ^ seed);
+    }
+
+    ret = fal_partition_write(part, (long)sec_off, pat, sizeof(pat));
+    if (ret != (int)sizeof(pat))
+    {
+        out->stage = "WRITE";
+        out->err_code = (ret < 0) ? ret : -RT_EIO;
+        (void)fal_partition_erase(part, (long)sec_off, NTN_STAGE_SECTOR_SIZE);
+        goto __test_done;
+    }
+
+    rt_memset(rb, 0x00, sizeof(rb));
+    ret = fal_partition_read(part, (long)sec_off, rb, sizeof(rb));
+    if (ret != (int)sizeof(rb) || rt_memcmp(pat, rb, sizeof(pat)) != 0)
+    {
+        out->stage = "VERIFY";
+        out->err_code = (ret < 0) ? ret : -RT_EIO;
+        (void)fal_partition_erase(part, (long)sec_off, NTN_STAGE_SECTOR_SIZE);
+        goto __test_done;
+    }
+
+    ret = fal_partition_erase(part, (long)sec_off, NTN_STAGE_SECTOR_SIZE);
+    if (ret < 0)
+    {
+        out->stage = "CLEANUP";
+        out->err_code = ret;
+        goto __test_done;
+    }
+
+    for (chunk_off = 0U; chunk_off < NTN_STAGE_SECTOR_SIZE; chunk_off += (rt_uint32_t)sizeof(rb))
+    {
+        rt_memset(rb, 0x00, sizeof(rb));
+        ret = fal_partition_read(part, (long)(sec_off + chunk_off), rb, sizeof(rb));
+        if (ret != (int)sizeof(rb))
+        {
+            out->stage = "CLEANUP_READ";
+            out->err_code = (ret < 0) ? ret : -RT_EIO;
+            goto __test_done;
+        }
+        for (i = 0U; i < sizeof(rb); i++)
+        {
+            if (rb[i] != 0xFFU)
+            {
+                out->stage = "CLEANUP_BLANK";
+                out->err_code = -RT_EIO;
+                goto __test_done;
+            }
+        }
+    }
+    out->blank_bytes = (rt_uint32_t)NTN_STAGE_SECTOR_SIZE;
+
+    rt_memset(rb, 0x00, sizeof(rb));
+    ret = fal_partition_read(part, (long)(sec_off - 64U), rb, sizeof(rb));
+    if (ret != (int)sizeof(rb) || flash_hash64(rb) != neighbor_before)
+    {
+        out->stage = "NEIGHBOR64_CHECK";
+        out->err_code = (ret < 0) ? ret : -RT_EIO;
+        goto __test_done;
+    }
+    out->neighbor64_ok = RT_TRUE;
+    out->ok = RT_TRUE;
+    out->stage = "DONE";
+    out->err_code = 0;
+
+__test_done:
+    out->elapsed_ms = (rt_uint32_t)(((rt_uint64_t)(rt_tick_get() - t0) * 1000U) /
+                                    RT_TICK_PER_SECOND);
+    {
+        rt_base_t level = rt_hw_interrupt_disable();
+        s_last_test_result = *out;
+        s_last_test_ran = RT_TRUE;
+        rt_hw_interrupt_enable(level);
+    }
+    return out->ok ? RT_EOK : -RT_EIO;
 }
 
 static rt_bool_t flash_ntn_stage_valid(sfud_flash_t flash)

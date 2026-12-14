@@ -253,6 +253,58 @@ rt_bool_t param_has_persisted_config(void)
     return s_persisted_config;
 }
 
+void param_get_boot_work_mode(rt_uint8_t *out_boot_mode, rt_bool_t *out_flash_valid)
+{
+    param_config_t probe;
+    rt_uint32_t best_rev = 0U;
+    rt_uint8_t best_mode = PARAM_MODE_AT_PASSTHROUGH;
+    rt_bool_t found = RT_FALSE;
+
+    if (out_boot_mode != RT_NULL)
+    {
+        *out_boot_mode = PARAM_MODE_AT_PASSTHROUGH;
+    }
+    if (out_flash_valid != RT_NULL)
+    {
+        *out_flash_valid = RT_FALSE;
+    }
+    if (!s_param_inited || s_param_part == RT_NULL)
+    {
+        return;
+    }
+
+    rt_mutex_take(&s_param_lock, RT_WAITING_FOREVER);
+    if (fal_partition_read(s_param_part, PARAM_SECTOR_A_OFF,
+                           (rt_uint8_t *)&probe, sizeof(probe)) >= 0 &&
+        param_config_is_valid(&probe))
+    {
+        found = RT_TRUE;
+        best_rev = probe.revision;
+        best_mode = probe.work_mode;
+    }
+    if (fal_partition_read(s_param_part, PARAM_SECTOR_B_OFF,
+                           (rt_uint8_t *)&probe, sizeof(probe)) >= 0 &&
+        param_config_is_valid(&probe))
+    {
+        if (!found || probe.revision > best_rev)
+        {
+            found = RT_TRUE;
+            best_rev = probe.revision;
+            best_mode = probe.work_mode;
+        }
+    }
+    rt_mutex_release(&s_param_lock);
+
+    if (out_boot_mode != RT_NULL)
+    {
+        *out_boot_mode = found ? best_mode : PARAM_MODE_AT_PASSTHROUGH;
+    }
+    if (out_flash_valid != RT_NULL)
+    {
+        *out_flash_valid = found;
+    }
+}
+
 static rt_err_t param_save_locked(void)
 {
     param_config_t verify;

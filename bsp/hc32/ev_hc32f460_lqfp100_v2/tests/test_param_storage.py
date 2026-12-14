@@ -82,6 +82,17 @@ int main(void)
     assert(param_set_work_mode(0, PARAM_SAVE_BEST_EFFORT) == PARAM_APPLIED_VOLATILE);
     assert(!s_persisted_config && s_config.work_mode == 0 && s_config.revision == 1);
     assert(memcmp(&saved, nv + 4096, sizeof(saved)) == 0 && !s_param_lock.held);
+    {
+        rt_uint8_t boot_mode = 99U;
+        rt_bool_t flash_valid = RT_FALSE;
+        /* Even though RAM work_mode became 0 (volatile), reboot will load valid sector B (work_mode == 1)! */
+        param_get_boot_work_mode(&boot_mode, &flash_valid);
+        assert(flash_valid == RT_TRUE && boot_mode == 1U);
+        /* Temporary RAM-only mode switch also preserves Flash boot_mode == 1 */
+        assert(param_set_work_mode(0, PARAM_SAVE_RAM_ONLY) == RT_EOK);
+        param_get_boot_work_mode(&boot_mode, &flash_valid);
+        assert(flash_valid == RT_TRUE && boot_mode == 1U && !s_persisted_config);
+    }
     return 0;
 }
 """
@@ -99,8 +110,8 @@ def main():
     statics = source[source.index("#define PARAM_SECTOR_SIZE"):source.index("static rt_uint32_t param_calc_crc")]
     functions = ("param_calc_crc", "param_set_defaults", "param_baud_is_valid", "param_ipv4_is_valid",
                  "param_host_is_valid", "param_config_is_valid", "param_save_locked", "param_finish_update",
-                 "param_set_work_mode", "param_set_host", "param_set_ports", "param_set_rs232_baud",
-                 "param_reserve_report_ids", "param_reset_factory")
+                 "param_get_boot_work_mode", "param_set_work_mode", "param_set_host", "param_set_ports",
+                 "param_set_rs232_baud", "param_reserve_report_ids", "param_reset_factory")
     code = "\n".join((STUBS, defines, config, policy, statics,
                       *(function(source, name) for name in functions), CASES))
     with tempfile.TemporaryDirectory(prefix="ntn_param_storage_") as directory:

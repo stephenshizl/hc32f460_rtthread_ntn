@@ -27,6 +27,7 @@ static rt_uint32_t s_boot_id;
 static rt_uint32_t s_confirm_nonce;
 static rt_tick_t s_confirm_expiry;
 static rt_uint8_t s_confirm_action;
+static char s_factory_round[24];
 
 #define MCU_CONFIRM_NONE       0U
 #define MCU_CONFIRM_NVCLR      1U
@@ -75,9 +76,76 @@ static const char *cmd_set_value(const char *cmd, const char *name)
     return RT_NULL;
 }
 
+static void read_mcu_uid_hex(char out_hex[25])
+{
+    stc_efm_unique_id_t uid;
+    rt_memset(&uid, 0, sizeof(uid));
+    EFM_GetUID(&uid);
+    rt_snprintf(out_hex, 25U, "%08X%08X%08X",
+                (unsigned int)uid.u32UniqueID0,
+                (unsigned int)uid.u32UniqueID1,
+                (unsigned int)uid.u32UniqueID2);
+}
+
+static rt_bool_t handle_round_token(const char *cmd, char *out, rt_size_t out_size,
+                                    mcu_cmd_channel_t channel)
+{
+    const char *value;
+    rt_size_t len;
+    rt_size_t i;
+
+    if (cmd_is_query(cmd, "AT+MCURND"))
+    {
+        rt_snprintf(out, out_size,
+                    "\r\n+MCURND:{\"round\":\"%s\"}\r\nOK\r\n",
+                    s_factory_round);
+        return RT_TRUE;
+    }
+    value = cmd_set_value(cmd, "AT+MCURND");
+    if (value == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    if (channel != MCU_CMD_CHANNEL_RS232)
+    {
+        cmd_error(out, out_size, 5);
+        return RT_TRUE;
+    }
+    len = rt_strlen(value);
+    if (len >= sizeof(s_factory_round))
+    {
+        cmd_error(out, out_size, 1);
+        return RT_TRUE;
+    }
+    for (i = 0U; i < len; i++)
+    {
+        char ch = value[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= 'a' && ch <= 'z') || ch == '-' || ch == '_'))
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+    }
+    if (len == 3U && rt_strcmp(value, "CLR") == 0)
+    {
+        s_factory_round[0] = '\0';
+    }
+    else
+    {
+        rt_memcpy(s_factory_round, value, len);
+        s_factory_round[len] = '\0';
+    }
+    rt_snprintf(out, out_size,
+                "\r\n+MCURND:{\"round\":\"%s\"}\r\nOK\r\n",
+                s_factory_round);
+    return RT_TRUE;
+}
+
 static rt_bool_t handle_identity(const char *cmd, char *out, rt_size_t out_size)
 {
     param_config_t cfg;
+    char uid_hex[25];
     if (!(cmd_is_query(cmd, "AT+MCUHELLO") || cmd_is_query(cmd, "AT+MCUVER")))
     {
         return RT_FALSE;
@@ -86,12 +154,13 @@ static rt_bool_t handle_identity(const char *cmd, char *out, rt_size_t out_size)
     {
         s_boot_id = rt_tick_get() + 1U;
     }
+    read_mcu_uid_hex(uid_hex);
     param_get_snapshot(&cfg);
     rt_snprintf(out, out_size,
-                "\r\n+MCUVER:{\"boot_id\":%u,\"fw\":\"%s\",\"hw\":\"%s\","
+                "\r\n+MCUVER:{\"boot_id\":%u,\"uid\":\"%s\",\"fw\":\"%s\",\"hw\":\"%s\","
                 "\"srs\":\"3.0\",\"ctrl\":2,\"build\":\"%s %s\","
                 "\"auth_required\":false}\r\nOK\r\n",
-                s_boot_id, cfg.dev_sw_ver, cfg.dev_hw_ver, __DATE__, __TIME__);
+                s_boot_id, uid_hex, cfg.dev_sw_ver, cfg.dev_hw_ver, __DATE__, __TIME__);
     return RT_TRUE;
 }
 
@@ -104,7 +173,7 @@ static rt_bool_t handle_capability(const char *cmd, char *out, rt_size_t out_siz
     rt_snprintf(out, out_size,
                 "\r\n+MCUCAP:{\"udp\":true,\"domain\":true,\"rx_query\":true,"
                 "\"rx_push\":true,\"rx_push_verified\":false,"
-                "\"downlink_to_rs232\":false,"
+                "\"downlink_to_rs232\":false,\"factory_v2\":true,"
 #ifdef NTN_OTA_APP
                 "\"upgrade\":true,\"ota_storage_ready\":%s,\"ota_layout\":%u,\"boot_abi\":%u,\"recovery_baud\":19200,"
                 "\"ota_max\":%u,\"raw_max\":256}\r\nOK\r\n",
@@ -128,15 +197,23 @@ static rt_bool_t handle_mode(const char *cmd, char *out, rt_size_t out_size)
     const char *value = cmd_set_value(cmd, "AT+MCUMODE");
     param_config_t cfg;
     rt_uint32_t mode;
+    rt_uint8_t boot_mode = PARAM_MODE_AT_PASSTHROUGH;
+    rt_bool_t flash_valid = RT_FALSE;
+    param_save_policy_t policy = PARAM_SAVE_BEST_EFFORT;
+    char mode_buf[16];
+    const char *comma;
     rt_err_t result;
 
     if (cmd_is_query(cmd, "AT+MCUMODE") || cmd_is_query(cmd, "AT+SETWORKMODE"))
     {
         param_get_snapshot(&cfg);
+        param_get_boot_work_mode(&boot_mode, &flash_valid);
         rt_snprintf(out, out_size,
-                    "\r\n+MCUMODE:{\"saved\":%u,\"effective\":%u,\"revision\":%u,\"persisted\":%s}\r\nOK\r\n",
-                    cfg.work_mode, cfg.work_mode, cfg.revision,
-                    persisted_text(param_has_persisted_config()));
+                    "\r\n+MCUMODE:{\"saved\":%u,\"effective\":%u,\"revision\":%u,"
+                    "\"persisted\":%s,\"flash_valid\":%s}\r\nOK\r\n",
+                    (unsigned int)boot_mode, (unsigned int)cfg.work_mode, cfg.revision,
+                    persisted_text(param_has_persisted_config()),
+                    persisted_text(flash_valid));
         return RT_TRUE;
     }
     if (value == RT_NULL)
@@ -147,21 +224,45 @@ static rt_bool_t handle_mode(const char *cmd, char *out, rt_size_t out_size)
     {
         return RT_FALSE;
     }
+    comma = rt_strstr(value, ",");
+    if (comma != RT_NULL)
+    {
+        rt_size_t prefix_len = (rt_size_t)(comma - value);
+        if (prefix_len == 0U || prefix_len >= sizeof(mode_buf) ||
+            rt_strcmp(comma + 1U, "RAM") != 0)
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        rt_memcpy(mode_buf, value, prefix_len);
+        mode_buf[prefix_len] = '\0';
+        value = mode_buf;
+        policy = PARAM_SAVE_RAM_ONLY;
+    }
     if (!parse_u32(value, &mode) || mode > 1U)
     {
         cmd_error(out, out_size, 1);
         return RT_TRUE;
     }
-    result = param_set_work_mode((rt_uint8_t)mode, PARAM_SAVE_BEST_EFFORT);
+    result = param_set_work_mode((rt_uint8_t)mode, policy);
     if (result < 0)
     {
         cmd_error(out, out_size, 3);
         return RT_TRUE;
     }
+    ntn_bridge_set((rt_uint8_t)mode == PARAM_MODE_AT_PASSTHROUGH);
+    if ((rt_uint8_t)mode == PARAM_MODE_RAW_UPLINK)
+    {
+        ntn_service_request_reconnect();
+    }
     param_get_snapshot(&cfg);
+    param_get_boot_work_mode(&boot_mode, &flash_valid);
     rt_snprintf(out, out_size,
-                "\r\n+MCUAPPLY:{\"state\":\"APPLIED\",\"rev\":%u,\"mode\":%u,\"persisted\":%s}\r\nOK\r\n",
-                cfg.revision, cfg.work_mode, persisted_text(result == RT_EOK));
+                "\r\n+MCUAPPLY:{\"state\":\"APPLIED\",\"rev\":%u,\"mode\":%u,"
+                "\"saved\":%u,\"persisted\":%s,\"volatile\":%s}\r\nOK\r\n",
+                cfg.revision, cfg.work_mode, (unsigned int)boot_mode,
+                persisted_text(result == RT_EOK && policy != PARAM_SAVE_RAM_ONLY),
+                persisted_text(policy == PARAM_SAVE_RAM_ONLY || result != RT_EOK));
     return RT_TRUE;
 }
 
@@ -636,11 +737,45 @@ static rt_bool_t handle_downlink(const char *cmd, char *out, rt_size_t out_size)
     return RT_TRUE;
 }
 
-static rt_bool_t handle_gnss_time(const char *cmd, char *out, rt_size_t out_size)
+static rt_bool_t handle_gnss_time(const char *cmd, char *out, rt_size_t out_size,
+                                  mcu_cmd_channel_t channel)
 {
     gnss_data_t data;
+    gnss_stats_t stats;
+    gnss_probe_result_t probe;
+    const char *sub_arg;
     rt_bool_t fixed;
     rt_uint32_t age_ms;
+
+    sub_arg = cmd_set_value(cmd, "AT+MCUGNSS");
+    if (sub_arg != RT_NULL)
+    {
+        rt_err_t pres;
+        if (rt_strcmp(sub_arg, "PROBE") != 0)
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        if (channel != MCU_CMD_CHANNEL_RS232)
+        {
+            cmd_error(out, out_size, 5);
+            return RT_TRUE;
+        }
+        pres = gnss_probe_uart(&probe, 1000U);
+        if (pres == -RT_EBUSY)
+        {
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUGNSSPROBE:{\"ok\":%s,\"stage\":\"%s\","
+                    "\"rtt_ms\":%u,\"reply\":\"%s\"}\r\nOK\r\n",
+                    probe.ok ? "true" : "false",
+                    probe.stage != RT_NULL ? probe.stage : "UNKNOWN",
+                    (unsigned int)probe.rtt_ms,
+                    probe.reply);
+        return RT_TRUE;
+    }
 
     if (!(cmd_is_query(cmd, "AT+MCUGNSS") ||
           cmd_is_query(cmd, "AT+MCULOCATION") ||
@@ -670,18 +805,25 @@ static rt_bool_t handle_gnss_time(const char *cmd, char *out, rt_size_t out_size
         }
         return RT_TRUE;
     }
+    gnss_get_stats(&stats);
     rt_snprintf(out, out_size,
                 "\r\n+MCUGNSS:{\"configured\":%s,"
                 "\"constellations\":\"GPS+BDS+GAL+SBAS+QZSS\","
                 "\"valid\":%s,\"age_ms\":%u,"
                 "\"lat_e7\":%d,\"lon_e7\":%d,\"alt_mm\":%d,"
                 "\"alt_valid\":%s,\"speed_cm_s\":%u,\"sats\":%u,"
-                "\"fix_quality\":%u}\r\nOK\r\n",
+                "\"fix_quality\":%u,\"rx_bytes\":%u,\"sentences\":%u,"
+                "\"nmea_ok\":%u,\"rmc_ok\":%u,\"gga_ok\":%u,"
+                "\"crc_err\":%u,\"fmt_err\":%u}\r\nOK\r\n",
                 gnss_is_configured() ? "true" : "false",
                 (fixed && age_ms <= 5000U) ? "true" : "false", age_ms,
                 data.latitude_e7, data.longitude_e7, data.altitude_mm,
                 data.altitude_valid ? "true" : "false", data.speed_cm_s,
-                data.sats_used, data.fix_quality);
+                data.sats_used, data.fix_quality,
+                (unsigned int)stats.bytes, (unsigned int)stats.sentences,
+                (unsigned int)stats.nmea_ok, (unsigned int)stats.rmc_ok,
+                (unsigned int)stats.gga_ok, (unsigned int)stats.checksum_error,
+                (unsigned int)stats.format_error);
     return RT_TRUE;
 }
 
@@ -1149,6 +1291,89 @@ static rt_bool_t handle_flash_info(const char *cmd, char *out, rt_size_t out_siz
     return RT_FALSE;
 }
 
+static rt_bool_t handle_flash_test(const char *cmd, char *out, rt_size_t out_size,
+                                   mcu_cmd_channel_t channel)
+{
+    app_flash_rw_test_t test;
+    const char *value;
+
+    if (cmd_is_query(cmd, "AT+MCUFLASHTEST"))
+    {
+        rt_bool_t ran = RT_FALSE;
+        app_flash_get_last_test(&test, &ran);
+        if (!ran)
+        {
+            rt_snprintf(out, out_size,
+                        "\r\n+MCUFLASHTEST:{\"ran\":false,\"ok\":false,\"part\":\"ntn_spare\","
+                        "\"stage\":\"IDLE\"}\r\nOK\r\n");
+            return RT_TRUE;
+        }
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUFLASHTEST:{\"ran\":true,\"ok\":%s,\"part\":\"ntn_spare\","
+                    "\"offset\":%u,\"phys_addr\":\"0x%06X\","
+                    "\"verify_bytes\":%u,\"blank_bytes\":%u,"
+                    "\"neighbor64_ok\":%s,\"stage\":\"%s\",\"err\":%d,"
+                    "\"elapsed_ms\":%u}\r\nOK\r\n",
+                    test.ok ? "true" : "false",
+                    (unsigned int)test.part_offset,
+                    (unsigned int)test.phys_addr,
+                    (unsigned int)test.verify_bytes,
+                    (unsigned int)test.blank_bytes,
+                    test.neighbor64_ok ? "true" : "false",
+                    test.stage != RT_NULL ? test.stage : "UNKNOWN",
+                    (int)test.err_code,
+                    (unsigned int)test.elapsed_ms);
+        return RT_TRUE;
+    }
+
+    value = cmd_set_value(cmd, "AT+MCUFLASHTEST");
+    if (value != RT_NULL)
+    {
+        if (rt_strcmp(value, "RUN") != 0)
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        if (channel != MCU_CMD_CHANNEL_RS232 ||
+            param_get_work_mode() != PARAM_MODE_AT_PASSTHROUGH ||
+            s_factory_round[0] == '\0')
+        {
+            cmd_error(out, out_size, 5);
+            return RT_TRUE;
+        }
+        if (!app_flash_op_try_acquire())
+        {
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
+        if (ntn_upgrade_running() || ntn_upgrade_pc_active() || ntn_upgrade_recovery_pending())
+        {
+            app_flash_op_release();
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
+        (void)app_flash_test_spare_top64(&test);
+        app_flash_op_release();
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUFLASHTEST:{\"ran\":true,\"ok\":%s,\"part\":\"ntn_spare\","
+                    "\"offset\":%u,\"phys_addr\":\"0x%06X\","
+                    "\"verify_bytes\":%u,\"blank_bytes\":%u,"
+                    "\"neighbor64_ok\":%s,\"stage\":\"%s\",\"err\":%d,"
+                    "\"elapsed_ms\":%u}\r\nOK\r\n",
+                    test.ok ? "true" : "false",
+                    (unsigned int)test.part_offset,
+                    (unsigned int)test.phys_addr,
+                    (unsigned int)test.verify_bytes,
+                    (unsigned int)test.blank_bytes,
+                    test.neighbor64_ok ? "true" : "false",
+                    test.stage != RT_NULL ? test.stage : "UNKNOWN",
+                    (int)test.err_code,
+                    (unsigned int)test.elapsed_ms);
+        return RT_TRUE;
+    }
+    return RT_FALSE;
+}
+
 static rt_bool_t handle_module_power(const char *cmd, char *out, rt_size_t out_size,
                                      mcu_cmd_channel_t channel)
 {
@@ -1260,7 +1485,8 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
     }
     if (rt_strcmp(cmd, "AT+MCUOTA=BOOT") == 0)
     {
-        if (ntn_upgrade_running() || ntn_upgrade_recovery_pending() || ntn_upgrade_pc_active())
+        if (app_flash_op_is_busy() || ntn_upgrade_running() ||
+            ntn_upgrade_recovery_pending() || ntn_upgrade_pc_active())
         {
             cmd_error(out, out_size, 6);
             return RT_TRUE;
@@ -1281,7 +1507,7 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
     }
 #endif
     if (rt_strcmp(cmd, "AT+MCUREBOOT") != 0) return RT_FALSE;
-    if (ntn_upgrade_running())
+    if (app_flash_op_is_busy() || ntn_upgrade_running())
     {
         cmd_error(out, out_size, 6);
         return RT_TRUE;
@@ -1328,8 +1554,10 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
     rt_memcpy(cmd, line, line_len);
     cmd[line_len] = '\0';
 
-    if (bt_identity_command(cmd,response,response_size) ||
+    if (bt_identity_command_ch(cmd, response, response_size,
+                               channel == MCU_CMD_CHANNEL_BLE ? 1 : 0) ||
         handle_reboot(cmd, response, response_size, action) ||
+        handle_round_token(cmd, response, response_size, channel) ||
         handle_identity(cmd, response, response_size) ||
         handle_capability(cmd, response, response_size) ||
         handle_mode(cmd, response, response_size) ||
@@ -1341,7 +1569,7 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
         handle_dns(cmd, response, response_size) ||
         handle_rx_mode(cmd, response, response_size) ||
         handle_downlink(cmd, response, response_size) ||
-        handle_gnss_time(cmd, response, response_size) ||
+        handle_gnss_time(cmd, response, response_size, channel) ||
         handle_fixed_mode_settings(cmd, response, response_size) ||
         handle_report_settings(cmd, response, response_size) ||
         handle_status(cmd, response, response_size) ||
@@ -1351,6 +1579,7 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
         handle_destructive(cmd, response, response_size) ||
         handle_power_stub(cmd, response, response_size) ||
         handle_flash_info(cmd, response, response_size) ||
+        handle_flash_test(cmd, response, response_size, channel) ||
         handle_module_power(cmd, response, response_size, channel))
     {
         return RT_TRUE;
@@ -1387,7 +1616,11 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
     }
     if (rt_strcmp(cmd, "AT+MCUNTNUPG=ENTER") == 0)
     {
-        if (ntn_upgrade_available())
+        if (app_flash_op_is_busy())
+        {
+            cmd_error(response, response_size, 6);
+        }
+        else if (ntn_upgrade_available())
         {
             action->type = MCU_CMD_ACTION_NTN_UPGRADE;
             rt_snprintf(response, response_size, "\r\n+MCUNTNUPG:READY,1\r\nOK\r\n");

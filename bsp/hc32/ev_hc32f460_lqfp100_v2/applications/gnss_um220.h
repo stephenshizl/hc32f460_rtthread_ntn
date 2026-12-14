@@ -82,13 +82,22 @@ typedef struct
 {
     rt_uint32_t bytes;             /* Total raw bytes received */
     rt_uint32_t sentences;         /* Total sentences processed */
-    rt_uint32_t rmc_ok;            /* Successfully parsed RMC sentences */
-    rt_uint32_t gga_ok;            /* Successfully parsed GGA sentences */
+    rt_uint32_t nmea_ok;           /* Checksum-verified RMC/GGA navigation frames */
+    rt_uint32_t rmc_ok;            /* Successfully parsed time-valid RMC sentences */
+    rt_uint32_t gga_ok;            /* Successfully parsed time-valid GGA sentences */
     rt_uint32_t checksum_error;    /* XOR Checksum mismatch count */
     rt_uint32_t format_error;      /* Syntax / field validation errors */
     rt_uint32_t overflow_error;    /* Buffer overflow / frame too long */
     rt_uint32_t unsupported;       /* Other NMEA sentences (e.g. GSV, GSA) */
 } gnss_stats_t;
+
+typedef struct
+{
+    rt_bool_t   ok;
+    const char *stage;
+    rt_uint32_t rtt_ms;
+    char        reply[48];
+} gnss_probe_result_t;
 
 /**
  * @brief GNSS sentence receive callback function prototype
@@ -141,6 +150,11 @@ rt_err_t gnss_configure_all(void);
  * @brief Return whether the last automatic UM220 configuration completed successfully
  */
 rt_bool_t gnss_is_configured(void);
+
+/**
+ * @brief Execute a live read-only $CFGSYS*1B transaction over UART2 and verify data + $OK
+ */
+rt_err_t gnss_probe_uart(gnss_probe_result_t *out, rt_uint32_t timeout_ms);
 
 /**
  * @brief Control GNSS/RNSS power rail with state invalidation and config recovery

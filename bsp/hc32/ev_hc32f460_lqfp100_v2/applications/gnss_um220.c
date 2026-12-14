@@ -705,13 +705,17 @@ static void nmea_process_sentence(const char *sentence, rt_uint16_t length, rt_u
 
     if (nmea_sentence_matches(&fields[0], 'R', 'M', 'C') != 0U)
     {
-        nmea_res_t res = nmea_parse_rmc(fields, field_cnt, gen);
+        nmea_res_t res;
+        _gnss_stats.nmea_ok++;
+        res = nmea_parse_rmc(fields, field_cnt, gen);
         if (res == NMEA_RES_OK_RMC) _gnss_stats.rmc_ok++;
         else _gnss_stats.format_error++;
     }
     else if (nmea_sentence_matches(&fields[0], 'G', 'G', 'A') != 0U)
     {
-        nmea_res_t res = nmea_parse_gga(fields, field_cnt, gen);
+        nmea_res_t res;
+        _gnss_stats.nmea_ok++;
+        res = nmea_parse_gga(fields, field_cnt, gen);
         if (res == NMEA_RES_OK_GGA) _gnss_stats.gga_ok++;
         else _gnss_stats.format_error++;
     }
@@ -960,6 +964,122 @@ rt_bool_t gnss_is_configured(void)
     configured = _configured;
     rt_mutex_release(&_mutex_data);
     return configured;
+}
+
+rt_bool_t gnss_parse_cfgsys_probe_resp(const char *resp, char *out_reply, rt_size_t out_cap)
+{
+    const char *p = resp;
+    rt_bool_t has_data = RT_FALSE;
+    rt_bool_t has_ok = RT_FALSE;
+
+    if (out_reply != RT_NULL && out_cap > 0U)
+    {
+        out_reply[0] = '\0';
+    }
+    if (resp == RT_NULL || resp[0] == '\0')
+    {
+        return RT_FALSE;
+    }
+
+    while (*p != '\0')
+    {
+        const char *eol = p;
+        rt_size_t len;
+        while (*eol != '\0' && *eol != '\r' && *eol != '\n')
+        {
+            eol++;
+        }
+        len = (rt_size_t)(eol - p);
+        if (len >= 8U && rt_strncmp(p, "$CFGSYS", 7U) == 0 &&
+            (p[7] == ',' || p[7] == ' ' || p[7] == ':'))
+        {
+            rt_size_t copy_i = 0U;
+            rt_size_t src_i;
+            /* Require non-empty data after separator; bare echoed $CFGSYS*1B is rejected. */
+            for (src_i = 8U; src_i < len && p[src_i] != '*'; src_i++)
+            {
+                char ch = p[src_i];
+                if (ch != ' ' && ch != '\t')
+                {
+                    has_data = RT_TRUE;
+                }
+                if (out_reply != RT_NULL && out_cap > 1U && copy_i < (out_cap - 1U) &&
+                    ch >= 0x20 && ch <= 0x7E && ch != '"')
+                {
+                    out_reply[copy_i++] = ch;
+                }
+            }
+            if (out_reply != RT_NULL && out_cap > 0U)
+            {
+                out_reply[copy_i] = '\0';
+            }
+        }
+        else if (len >= 3U && rt_strncmp(p, "$OK", 3U) == 0 &&
+                 (len == 3U || p[3] == '*' || p[3] == ',' || p[3] == ' '))
+        {
+            has_ok = RT_TRUE;
+        }
+        p = eol;
+        while (*p == '\r' || *p == '\n')
+        {
+            p++;
+        }
+    }
+    return (has_data && has_ok) ? RT_TRUE : RT_FALSE;
+}
+
+rt_err_t gnss_probe_uart(gnss_probe_result_t *out, rt_uint32_t timeout_ms)
+{
+    char response[GNSS_CFG_RESP_MAX_SZ];
+    rt_tick_t t0;
+    rt_err_t result;
+    rt_uint32_t wait_ms = (timeout_ms == 0U) ? GNSS_CFG_TIMEOUT_MS : timeout_ms;
+
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+    rt_memset(out, 0, sizeof(*out));
+    out->stage = "INIT";
+    if (!_inited || _gnss_dev == RT_NULL)
+    {
+        out->stage = "NOT_INITED";
+        return -RT_ERROR;
+    }
+    if (!hw_power_rnss_get())
+    {
+        out->stage = "POWER_OFF";
+        return -RT_EIO;
+    }
+
+    t0 = rt_tick_get();
+    result = gnss_exec_body_gen("CFGSYS", response, sizeof(response),
+                                wait_ms, RT_TRUE, _power_gen);
+    out->rtt_ms = (rt_uint32_t)(((rt_uint64_t)(rt_tick_get() - t0) * 1000U) /
+                                RT_TICK_PER_SECOND);
+    if (result == -RT_EBUSY)
+    {
+        out->stage = "BUSY";
+        return -RT_EBUSY;
+    }
+    if (result == -RT_ETIMEOUT)
+    {
+        out->stage = "TIMEOUT";
+        return -RT_ETIMEOUT;
+    }
+    if (result != RT_EOK)
+    {
+        out->stage = "CMD_FAIL";
+        return result;
+    }
+    if (!gnss_parse_cfgsys_probe_resp(response, out->reply, sizeof(out->reply)))
+    {
+        out->stage = "BAD_RESPONSE";
+        return -RT_EIO;
+    }
+    out->ok = RT_TRUE;
+    out->stage = "OK";
+    return RT_EOK;
 }
 
 rt_err_t gnss_power_set(rt_bool_t on)

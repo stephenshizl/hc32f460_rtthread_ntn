@@ -88,6 +88,7 @@ int param_manager_init(void);
 const param_config_t *param_get_active(void);
 void param_get_snapshot(param_config_t *out_config);
 rt_bool_t param_has_persisted_config(void);
+void param_get_boot_work_mode(rt_uint8_t *out_boot_mode, rt_bool_t *out_flash_valid);
 
 typedef enum
 {

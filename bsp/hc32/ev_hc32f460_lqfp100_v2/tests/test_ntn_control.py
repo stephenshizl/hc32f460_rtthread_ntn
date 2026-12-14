@@ -47,8 +47,11 @@ typedef size_t rt_size_t;
 typedef uint8_t rt_uint8_t;
 typedef uint16_t rt_uint16_t;
 typedef uint32_t rt_uint32_t;
+typedef uint64_t rt_uint64_t;
 typedef int32_t rt_int32_t;
 typedef uint32_t rt_tick_t;
+static void *_at_timeout_timer = NULL;
+static void rt_timer_stop(void *t) { (void)t; }
 static int _identity_query_active;
 static rt_bool_t _upgrade_uart, upgrade_busy, recovery_pending;
 static rt_bool_t ntn_upgrade_running(void) { return upgrade_busy; }
@@ -93,6 +96,18 @@ static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *bytes, rt_size_t length)
 #define PIN_HIGH 1
 #define PIN_MODE_OUTPUT 1
 #define PARAM_MODE_AT_PASSTHROUGH 0
+#define PARAM_MODE_RAW_UPLINK 1
+#define PARAM_SAVE_RAM_ONLY 0
+#define PARAM_SAVE_REQUIRED 1
+#define PARAM_SAVE_BEST_EFFORT 2
+#define PARAM_APPLIED_VOLATILE 1
+typedef int param_save_policy_t;
+typedef int rt_base_t;
+#define RT_ENOSYS 7
+#define RT_TICK_PER_SECOND 1000U
+#define NTN_STAGE_SECTOR_SIZE 0x1000UL
+#define rt_memset memset
+#define rt_memcmp memcmp
 static int _mutex_cmd, _mutex_resp, _mutex_at_line, _service_lock;
 enum { NTN_REG_UNKNOWN = 0 };
 enum { NTN_SERVICE_DISABLED = 0 };
@@ -126,6 +141,91 @@ typedef struct {
 } app_flash_info_t;
 static app_flash_info_t stub_flash_info = { 1, 1, 1, "BY25Q64ES", 0x68, 0x40, 0x17, 8388608U, 4096U };
 static void app_flash_get_info(app_flash_info_t *info) { *info = stub_flash_info; }
+typedef struct {
+    rt_bool_t ok;
+    rt_bool_t neighbor64_ok;
+    const char *stage;
+    rt_uint32_t part_offset, phys_addr, verify_bytes, blank_bytes, elapsed_ms;
+    rt_int32_t err_code;
+} app_flash_rw_test_t;
+struct fal_partition { const char *name; const char *flash_name; long offset; size_t len; };
+static struct fal_partition stub_spare_part = { "ntn_spare", "norflash0", 0x519000L, 0x2E7000U };
+static rt_uint8_t stub_spare_top_sector[4096];
+static rt_uint8_t stub_neighbor64[64];
+static int stub_flash_wp_fault, stub_spare_missing, stub_geometry_bad, stub_erase_calls, stub_write_calls;
+static volatile rt_bool_t s_flash_op_busy = RT_FALSE;
+static rt_bool_t s_last_test_ran = RT_FALSE;
+static app_flash_rw_test_t s_last_test_result;
+static char s_factory_round[24];
+static rt_base_t rt_hw_interrupt_disable(void) { return 0; }
+static void rt_hw_interrupt_enable(rt_base_t l) { (void)l; }
+static rt_bool_t flash_spare_contract_ok(const struct fal_partition *part) {
+    return (part != NULL && !stub_geometry_bad &&
+            part->offset == 0x519000L && part->len == 0x2E7000U &&
+            strcmp(part->flash_name, "norflash0") == 0) ? RT_TRUE : RT_FALSE;
+}
+static const struct fal_partition *app_flash_get_partition(const char *name) {
+    if (!stub_spare_missing && strcmp(name, "ntn_spare") == 0) return &stub_spare_part;
+    return NULL;
+}
+static int fal_partition_erase(const struct fal_partition *p, long addr, size_t size) {
+    assert(p == &stub_spare_part && addr == 0x2E6000L && size == 4096U);
+    stub_erase_calls++;
+    if (stub_flash_wp_fault == 1) return 0; /* Simulate WP pin stuck low: erase is a no-op */
+    memset(stub_spare_top_sector, 0xFF, sizeof(stub_spare_top_sector));
+    if (stub_flash_wp_fault == 3 && stub_erase_calls >= 2) {
+        stub_spare_top_sector[4095] = 0x7FU; /* Simulate tail byte 4095 failing cleanup erase */
+    }
+    if (stub_flash_wp_fault == 4 && stub_erase_calls >= 2) {
+        stub_neighbor64[63] ^= 0x01U; /* Simulate neighbor 64B disturbance */
+    }
+    return (int)size;
+}
+static int fal_partition_write(const struct fal_partition *p, long addr, const rt_uint8_t *buf, size_t size) {
+    assert(p == &stub_spare_part && addr == 0x2E6000L && size <= 4096U);
+    stub_write_calls++;
+    if (stub_flash_wp_fault == 2) return (int)size; /* Simulate program ignored due to WP */
+    for (size_t i = 0; i < size; i++) stub_spare_top_sector[i] &= buf[i];
+    return (int)size;
+}
+static int fal_partition_read(const struct fal_partition *p, long addr, rt_uint8_t *buf, size_t size) {
+    assert(p == &stub_spare_part);
+    if (addr == (0x2E6000L - 64L)) {
+        assert(size == 64U);
+        memcpy(buf, stub_neighbor64, 64U);
+        return 64;
+    }
+    assert(addr >= 0x2E6000L && (size_t)(addr - 0x2E6000L) + size <= 4096U);
+    memcpy(buf, stub_spare_top_sector + (addr - 0x2E6000L), size);
+    return (int)size;
+}
+rt_bool_t app_flash_op_try_acquire(void);
+void app_flash_op_release(void);
+rt_bool_t app_flash_op_is_busy(void);
+void app_flash_get_last_test(app_flash_rw_test_t *out, rt_bool_t *out_ran);
+rt_err_t app_flash_test_spare_top64(app_flash_rw_test_t *out);
+typedef struct { rt_uint8_t work_mode; rt_uint32_t revision; } param_config_t;
+static rt_uint8_t stub_work_mode = PARAM_MODE_AT_PASSTHROUGH;
+static rt_uint8_t stub_boot_mode = PARAM_MODE_AT_PASSTHROUGH;
+static rt_bool_t stub_persisted = RT_TRUE, stub_flash_valid = RT_TRUE;
+static int stub_save_fail;
+static rt_uint32_t stub_param_rev = 1U;
+static int stub_reconnect_calls;
+static void param_get_snapshot(param_config_t *cfg) { cfg->work_mode = stub_work_mode; cfg->revision = stub_param_rev; }
+static rt_bool_t param_has_persisted_config(void) { return stub_persisted; }
+static void param_get_boot_work_mode(rt_uint8_t *out_mode, rt_bool_t *out_valid) {
+    if (out_mode) *out_mode = stub_boot_mode;
+    if (out_valid) *out_valid = stub_flash_valid;
+}
+static rt_err_t param_set_work_mode(rt_uint8_t mode, int policy) {
+    stub_work_mode = mode;
+    if (policy == PARAM_SAVE_RAM_ONLY) { stub_persisted = RT_FALSE; return RT_EOK; }
+    if (stub_save_fail) { stub_persisted = RT_FALSE; return PARAM_APPLIED_VOLATILE; }
+    stub_boot_mode = mode; stub_persisted = RT_TRUE; stub_flash_valid = RT_TRUE; stub_param_rev++;
+    return RT_EOK;
+}
+static void ntn_service_request_reconnect(void) { stub_reconnect_calls++; }
+void ntn_bridge_set(rt_bool_t enable);
 static rt_bool_t _modem_sleeping, _debug_locked, _bridge_active = 1;
 static rt_tick_t _debug_lock_deadline, _pc_command_deadline;
 static void (*_raw_rx_handler)(const rt_uint8_t *, rt_size_t, rt_bool_t);
@@ -147,8 +247,12 @@ static int cpu_resets, rtt_reset;
 static char s_command[384], s_local_response[2048];
 #define CTRL2_TYPE_LOCAL_FINAL 1
 static rt_bool_t handle_reboot(const char *, char *, rt_size_t, mcu_cmd_action_t *);
+static rt_bool_t handle_round_token(const char *, char *, rt_size_t, mcu_cmd_channel_t);
+static rt_bool_t handle_mode(const char *, char *, rt_size_t);
 static rt_bool_t handle_flash_info(const char *, char *, rt_size_t);
+static rt_bool_t handle_flash_test(const char *, char *, rt_size_t, mcu_cmd_channel_t);
 static rt_bool_t handle_module_power(const char *, char *, rt_size_t, mcu_cmd_channel_t);
+rt_bool_t gnss_parse_cfgsys_probe_resp(const char *, char *, rt_size_t);
 void mcu_local_cmd_apply_reboot(const mcu_cmd_action_t *);
 static int mcu_local_cmd_execute_ex(const rt_uint8_t *s, rt_size_t n, char *r,
                                     rt_size_t size, mcu_cmd_action_t *action,
@@ -158,7 +262,10 @@ static int mcu_local_cmd_execute_ex(const rt_uint8_t *s, rt_size_t n, char *r,
     memcpy(command, s, n); command[n] = 0;
     action->type = MCU_CMD_ACTION_NONE;
     return handle_reboot(command, r, size, action) ||
+           handle_round_token(command, r, size, channel) ||
+           handle_mode(command, r, size) ||
            handle_flash_info(command, r, size) ||
+           handle_flash_test(command, r, size, channel) ||
            handle_module_power(command, r, size, channel);
 }
 static int mcu_local_cmd_execute(const rt_uint8_t *s, rt_size_t n, char *r,
@@ -242,7 +349,7 @@ static rt_size_t rt_device_read(void *dev, int pos, void *data, rt_size_t count)
     return remaining;
 }
 static void ntn_rx_line_feed(rt_uint8_t ch) { (void)ch; }
-static int param_get_work_mode(void) { return PARAM_MODE_AT_PASSTHROUGH; }
+static int param_get_work_mode(void) { return stub_work_mode; }
 static void task_wdt_heartbeat_by_name(const char *name) { (void)name; }
 static void rt_pin_mode(int pin, int mode) { (void)pin; (void)mode; assert(!isr); }
 static void rt_pin_write(int pin, int level) {
@@ -488,6 +595,119 @@ int main(void) {
     at_line_dispatch((const rt_uint8_t *)"AT+MCUPWR=NTN,1", 15);
     assert(_ntn_power_state == 1 && strstr(last_pc_error, "APPLIED"));
 
+    /* Factory Mode 1 -> Mode 0 switch, persistence separation, and RAM-only temporary switch. */
+    reset_state();
+    stub_work_mode = PARAM_MODE_RAW_UPLINK;
+    stub_boot_mode = PARAM_MODE_RAW_UPLINK;
+    stub_persisted = RT_TRUE;
+    stub_save_fail = 0;
+    _bridge_active = RT_FALSE;
+    maint_local_command(NULL, (const uint8_t *)"AT+MCUMODE=0,RAM", 16);
+    assert(stub_work_mode == PARAM_MODE_AT_PASSTHROUGH && _bridge_active == RT_TRUE);
+    assert(strstr(last_pc_error, "\"mode\":0") && strstr(last_pc_error, "\"saved\":1") && strstr(last_pc_error, "\"persisted\":false"));
+    stub_save_fail = 1;
+    maint_local_command(NULL, (const uint8_t *)"AT+MCUMODE=0", 12);
+    assert(strstr(last_pc_error, "\"saved\":1") && strstr(last_pc_error, "\"persisted\":false"));
+    maint_local_command(NULL, (const uint8_t *)"AT+MCUMODE?", 11);
+    assert(strstr(last_pc_error, "\"saved\":1") && strstr(last_pc_error, "\"effective\":0") && strstr(last_pc_error, "\"persisted\":false"));
+    stub_save_fail = 0;
+    maint_local_command(NULL, (const uint8_t *)"AT+MCUMODE=0", 12);
+    assert(strstr(last_pc_error, "\"saved\":0") && strstr(last_pc_error, "\"persisted\":true"));
+
+    /* Factory AT+MCURND, read-only AT+MCUFLASHTEST?, Mode-0/RS232/round/mutex/geometry guards, and 4096B cleanup. */
+    reset_state();
+    {
+        char flash_resp[384], gnss_reply[48];
+        mcu_cmd_action_t act;
+        memset(stub_spare_top_sector, 0x12, sizeof(stub_spare_top_sector));
+        memset(stub_neighbor64, 0xA6, sizeof(stub_neighbor64));
+        stub_flash_wp_fault = 0; stub_spare_missing = 0; stub_geometry_bad = 0;
+        stub_erase_calls = 0; stub_write_calls = 0;
+        s_factory_round[0] = '\0'; s_last_test_ran = RT_FALSE; s_flash_op_busy = RT_FALSE;
+        stub_work_mode = PARAM_MODE_AT_PASSTHROUGH;
+        now = 1234U;
+
+        /* 1. Query AT+MCUFLASHTEST? and bare AT+MCUFLASHTEST MUST be pure read-only (0 erase, 0 write) */
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST?", 16, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"ran\":false") && stub_erase_calls == 0 && stub_write_calls == 0);
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST", 15, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"ran\":false") && stub_erase_calls == 0 && stub_write_calls == 0);
+
+        /* 2. AT+MCUFLASHTEST=RUN without active AT+MCURND session, or on BLE, or in Mode 1 MUST be rejected with +MCUERROR:5 and 0 erase */
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "+MCUERROR:5") && stub_erase_calls == 0);
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCURND=R1-8F3A", 17, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_BLE));
+        assert(strstr(flash_resp, "+MCUERROR:5"));
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCURND=R1-8F3A", 17, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"round\":\"R1-8F3A\""));
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_BLE));
+        assert(strstr(flash_resp, "+MCUERROR:5") && stub_erase_calls == 0);
+        stub_work_mode = PARAM_MODE_RAW_UPLINK;
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "+MCUERROR:5") && stub_erase_calls == 0);
+        stub_work_mode = PARAM_MODE_AT_PASSTHROUGH;
+
+        /* 3. Geometry/layout mismatch must abort at GEOMETRY_GUARD with 0 erase */
+        stub_geometry_bad = 1;
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"ok\":false") && strstr(flash_resp, "\"stage\":\"GEOMETRY_GUARD\"") && stub_erase_calls == 0);
+        stub_geometry_bad = 0;
+
+        /* 4. Normal Mode 0 RS232 RUN: erases, writes 64B, verifies, cleans up all 4096B to 0xFF, preserves neighbor 64B */
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"ok\":true") && strstr(flash_resp, "\"phys_addr\":\"0x7FF000\"") &&
+               strstr(flash_resp, "\"verify_bytes\":64") && strstr(flash_resp, "\"blank_bytes\":4096") &&
+               strstr(flash_resp, "\"neighbor64_ok\":true"));
+        for (int i = 0; i < 4096; i++) assert(stub_spare_top_sector[i] == 0xFFU);
+        {
+            int prev_erases = stub_erase_calls;
+            assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST?", 16, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+            assert(strstr(flash_resp, "\"ran\":true") && strstr(flash_resp, "\"ok\":true") && stub_erase_calls == prev_erases);
+        }
+
+        /* 5. WP stuck low (ERASE_BLANK), write ignore (VERIFY), byte 4095 tail-erase failure (CLEANUP_BLANK), neighbor64 disturbance */
+        memset(stub_spare_top_sector, 0x12, 64);
+        stub_flash_wp_fault = 1;
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"ok\":false") && strstr(flash_resp, "\"stage\":\"ERASE_BLANK\""));
+
+        memset(stub_spare_top_sector, 0xFF, sizeof(stub_spare_top_sector));
+        stub_flash_wp_fault = 2;
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"ok\":false") && strstr(flash_resp, "\"stage\":\"VERIFY\""));
+
+        stub_erase_calls = 0;
+        stub_flash_wp_fault = 3;
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"ok\":false") && strstr(flash_resp, "\"stage\":\"CLEANUP_BLANK\""));
+
+        stub_erase_calls = 0;
+        stub_flash_wp_fault = 4;
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "\"ok\":false") && strstr(flash_resp, "\"stage\":\"NEIGHBOR64_CHECK\""));
+        stub_flash_wp_fault = 0;
+
+        /* 6. Operation lock / upgrade busy mutual exclusion */
+        upgrade_busy = 1;
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "+MCUERROR:6"));
+        upgrade_busy = 0;
+        assert(app_flash_op_try_acquire() == RT_TRUE);
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUFLASHTEST=RUN", 19, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "+MCUERROR:6"));
+        assert(mcu_local_cmd_execute_ex((const rt_uint8_t *)"AT+MCUREBOOT", 12, flash_resp, sizeof(flash_resp), &act, MCU_CMD_CHANNEL_RS232));
+        assert(strstr(flash_resp, "+MCUERROR:6"));
+        app_flash_op_release();
+
+        /* 7. GNSS $CFGSYS*1B probe response parser: accepts data+$OK, rejects echoed request / $OK-only / empty data */
+        assert(gnss_parse_cfgsys_probe_resp("$CFGSYS,h11*52\r\n$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_TRUE);
+        assert(strcmp(gnss_reply, "h11") == 0);
+        assert(gnss_parse_cfgsys_probe_resp("$CFGSYS*1B\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
+        assert(gnss_parse_cfgsys_probe_resp("$CFGSYS*1B\r\n$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
+        assert(gnss_parse_cfgsys_probe_resp("$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
+        assert(gnss_parse_cfgsys_probe_resp("$CFGSYS,\r\n$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
+    }
+
     puts("NTN control regressions passed");
     return 0;
 }
@@ -506,13 +726,20 @@ def main():
     main_source = (BSP / "applications/main.c").read_text(encoding="utf-8")
     header = (BSP / "applications/mcu_local_cmd.h").read_text(encoding="utf-8")
     action_types = header[header.index("typedef enum"):header.index("/*\n * Execute")]
+    NTN_FUNCTIONS_EXT = NTN_FUNCTIONS + ["ntn_bridge_set"]
+    flash_source = (BSP / "applications/app_flash.c").read_text(encoding="utf-8")
+    gnss_source = (BSP / "applications/gnss_um220.c").read_text(encoding="utf-8")
     code = "#include <stdint.h>\ntypedef uint32_t rt_uint32_t;\n" + action_types + STUBS
-    code += function(local, "cmd_error") + function(local, "cmd_is_query") + function(local, "cmd_set_value") + function(local, "handle_flash_info") + function(local, "handle_module_power") + function(local, "handle_reboot") + function(local, "mcu_local_cmd_apply_reboot")
+    for fn in ("app_flash_op_try_acquire", "app_flash_op_release", "app_flash_op_is_busy",
+               "app_flash_get_last_test", "flash_hash64", "app_flash_test_spare_top64"):
+        code += function(flash_source, fn)
+    code += function(gnss_source, "gnss_parse_cfgsys_probe_resp")
+    code += function(local, "cmd_error") + function(local, "parse_u32") + function(local, "cmd_is_query") + function(local, "cmd_set_value") + function(local, "persisted_text") + function(local, "handle_round_token") + function(local, "handle_mode") + function(local, "handle_flash_info") + function(local, "handle_flash_test") + function(local, "handle_module_power") + function(local, "handle_reboot") + function(local, "mcu_local_cmd_apply_reboot")
     code += function(router, "maint_local_command")
     code += "\n".join(function(ble, n) for n in (
         "ctrl2_trim_line", "ctrl2_is_printable", "ctrl2_handle_local"))
     code += function(main_source, "sys_reboot")
-    code += "\n".join(function(ntn, n) for n in NTN_FUNCTIONS)
+    code += "\n".join(function(ntn, n) for n in NTN_FUNCTIONS_EXT)
     code += "\n" + "\n".join(function(power, n) for n in POWER_FUNCTIONS) + CASES
     with tempfile.TemporaryDirectory(prefix="ntn_control_") as directory:
         source = Path(directory) / "test.c"
