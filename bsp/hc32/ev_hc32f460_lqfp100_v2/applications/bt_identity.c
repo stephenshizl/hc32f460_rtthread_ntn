@@ -13,6 +13,19 @@
 #define RT_TICK_PER_SECOND 1000U
 #endif
 
+typedef struct {
+    rt_bool_t   online;
+    rt_bool_t   ext_supported;
+    rt_uint8_t  conn_flags;
+    rt_uint8_t  ae10[4];
+    char        mac[13];
+    char        actual[32];
+    const char *state;
+    rt_uint16_t reply_id;
+    rt_tick_t   reply_tick;
+    int         error;
+} bt_ident_snap_t;
+
 /* One policy lock covers changes and ACK reconciliation. Never hold it over
  * an NTN query or while waiting for an ACK handled by the RX task. */
 static struct rt_mutex s_name_lock;
@@ -24,6 +37,27 @@ static rt_uint32_t s_revision=1,s_ack_revision;
 static rt_uint16_t s_sequence,s_waiting,s_last_reply_id;
 static rt_tick_t s_last_reply;
 static int s_error;
+static rt_bool_t s_poll_busy,s_poll_done,s_poll_matched;
+static rt_uint16_t s_poll_req_id;
+static bt_ident_snap_t s_poll_snap;
+static void capture_live_snap_locked(bt_ident_snap_t *snap) {
+    snap->online=s_online;
+    snap->ext_supported=s_ext_supported;
+    snap->conn_flags=s_conn_flags;
+    memcpy(snap->ae10,s_ae10,sizeof(snap->ae10));
+    memcpy(snap->mac,s_mac,sizeof(snap->mac));
+    memcpy(snap->actual,s_actual,sizeof(snap->actual));
+    snap->state=s_state;
+    snap->reply_id=s_last_reply_id;
+    snap->reply_tick=s_last_reply;
+    snap->error=s_error;
+}
+static rt_uint16_t next_seq_locked(void) {
+    rt_uint16_t next=(rt_uint16_t)(s_sequence+1U);
+    if (!next) next=1U;
+    s_sequence=next;
+    return next;
+}
 static rt_uint32_t get32(const rt_uint8_t *p) {
     return ((rt_uint32_t)p[0]<<24)|((rt_uint32_t)p[1]<<16)|((rt_uint32_t)p[2]<<8)|p[3];
 }
@@ -82,7 +116,12 @@ void bt_identity_link_reply(rt_uint16_t id,const rt_uint8_t *p,rt_uint16_t len) 
     if (!any || all==0xff) {
         s_waiting=0;s_waiting_ext=RT_FALSE;s_online=RT_FALSE;s_mac[0]=s_actual[0]=0;
         memset(s_ae10,0,sizeof(s_ae10));s_ctrl_token[0]=0;
-        s_error=21;s_state="INVALID_MAC";rt_mutex_release(&s_name_lock);return;
+        s_error=21;s_state="INVALID_MAC";
+        if (s_poll_busy && id==s_poll_req_id) {
+            s_poll_done=RT_TRUE;s_poll_matched=RT_FALSE;
+            capture_live_snap_locked(&s_poll_snap);
+        }
+        rt_mutex_release(&s_name_lock);return;
     }
     s_waiting=0;s_waiting_ext=RT_FALSE;s_last_reply_id=id;
     s_online=RT_TRUE;s_last_reply=rt_tick_get();s_conn_flags=p[1];
@@ -101,6 +140,10 @@ void bt_identity_link_reply(rt_uint16_t id,const rt_uint8_t *p,rt_uint16_t len) 
     else if (!strcmp(c.ble_name,s_actual) && s_ack_revision==s_revision) s_state="APPLIED";
     else if (p[0]==1) s_state="DEFERRED";
     else s_state="PENDING";
+    if (s_poll_busy && id==s_poll_req_id) {
+        s_poll_done=RT_TRUE;s_poll_matched=RT_TRUE;
+        capture_live_snap_locked(&s_poll_snap);
+    }
     rt_mutex_release(&s_name_lock);
 }
 void bt_identity_sn_changed(void) {
@@ -120,46 +163,88 @@ static rt_bool_t parse_hex8_upper(const char *in,char out_hex[9]) {
     }
     out_hex[8]=0;return RT_TRUE;
 }
-static rt_bool_t wait_for_reply_id(rt_uint16_t req_id,unsigned max_slices) {
+static rt_bool_t wait_for_poll_result(rt_uint16_t req_id,unsigned max_slices,const char **out_reason) {
     unsigned slice;
     for (slice=0;slice<max_slices;slice++) {
-        rt_bool_t done;
         rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);
-        done=(s_last_reply_id==req_id)?RT_TRUE:RT_FALSE;
+        if (s_poll_req_id!=req_id) {
+            rt_mutex_release(&s_name_lock);
+            *out_reason="PREEMPTED";
+            return RT_FALSE;
+        }
+        if (s_poll_done) {
+            rt_bool_t matched=(s_poll_matched && s_poll_snap.reply_id==req_id)?RT_TRUE:RT_FALSE;
+            rt_mutex_release(&s_name_lock);
+            *out_reason=matched?"OK":"INVALID_MAC";
+            return matched;
+        }
+        if (s_waiting!=req_id) {
+            rt_mutex_release(&s_name_lock);
+            *out_reason="PREEMPTED";
+            return RT_FALSE;
+        }
         rt_mutex_release(&s_name_lock);
-        if (done) return RT_TRUE;
         rt_thread_mdelay(10U);
     }
     rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);
-    if (s_last_reply_id==req_id) {rt_mutex_release(&s_name_lock);return RT_TRUE;}
+    if (s_poll_req_id!=req_id) {
+        rt_mutex_release(&s_name_lock);
+        *out_reason="PREEMPTED";
+        return RT_FALSE;
+    }
+    if (s_poll_done) {
+        rt_bool_t matched=(s_poll_matched && s_poll_snap.reply_id==req_id)?RT_TRUE:RT_FALSE;
+        rt_mutex_release(&s_name_lock);
+        *out_reason=matched?"OK":"INVALID_MAC";
+        return matched;
+    }
     if (s_waiting==req_id) {s_waiting=0;s_waiting_ext=RT_FALSE;}
+    else {
+        rt_mutex_release(&s_name_lock);
+        *out_reason="PREEMPTED";
+        return RT_FALSE;
+    }
     rt_mutex_release(&s_name_lock);
+    *out_reason="TIMEOUT";
     return RT_FALSE;
 }
-static void format_ident_locked(const param_bt_config_t *c,char *out,rt_size_t cap) {
+static void format_ident_view(const param_bt_config_t *c,const bt_ident_snap_t *snap,
+                              rt_bool_t is_poll,rt_bool_t poll_ok,rt_uint16_t poll_req_id,
+                              rt_uint16_t poll_reply_id,rt_bool_t poll_fallback,
+                              const char *poll_result,char *out,rt_size_t cap) {
     char mac[18]="",ae10[9]="";
-    rt_uint32_t age_ms=s_online ?
-        (rt_uint32_t)((((unsigned long long)(rt_tick_get()-s_last_reply))*1000ULL)/RT_TICK_PER_SECOND) :
+    rt_uint32_t age_ms=snap->online ?
+        (rt_uint32_t)((((unsigned long long)(rt_tick_get()-snap->reply_tick))*1000ULL)/RT_TICK_PER_SECOND) :
         0xFFFFFFFFUL;
-    if (s_mac[0]) rt_snprintf(mac,sizeof(mac),"%.2s:%.2s:%.2s:%.2s:%.2s:%.2s",
-        s_mac,s_mac+2,s_mac+4,s_mac+6,s_mac+8,s_mac+10);
-    if (s_ext_supported) rt_snprintf(ae10,sizeof(ae10),"%02X%02X%02X%02X",
-        s_ae10[0],s_ae10[1],s_ae10[2],s_ae10[3]);
+    if (snap->mac[0]) rt_snprintf(mac,sizeof(mac),"%.2s:%.2s:%.2s:%.2s:%.2s:%.2s",
+        snap->mac,snap->mac+2,snap->mac+4,snap->mac+6,snap->mac+8,snap->mac+10);
+    if (snap->ext_supported) rt_snprintf(ae10,sizeof(ae10),"%02X%02X%02X%02X",
+        snap->ae10[0],snap->ae10[1],snap->ae10[2],snap->ae10[3]);
     rt_snprintf(out,cap,
         "\r\n+MCUBTIDENT:{\"terminal_sn\":\"%s\",\"modem_sn\":\"%s\",\"imei\":\"%s\","
         "\"mac\":\"%s\",\"mode\":\"%s\",\"desired\":\"%s\",\"applied\":\"%s\","
         "\"source\":\"%s\",\"state\":\"%s\",\"link_version\":%u,"
         "\"connected\":%s,\"conn_flags\":%u,\"reply_age_ms\":%u,"
         "\"ae10_supported\":%s,\"ae10\":\"%s\",\"ctrl_token\":\"%s\","
-        "\"reply_id\":%u,\"last_error\":%d}\r\nOK\r\n",
-        c->dev_sn,s_modem_sn,s_imei,mac,mode_name(c),c->ble_name,s_actual,
-        s_source,s_state,s_online?1U:0U,s_conn_flags?"true":"false",
-        (unsigned)s_conn_flags,(unsigned)age_ms,
-        s_ext_supported?"true":"false",ae10,s_ctrl_token,
-        (unsigned)s_last_reply_id,s_error);
+        "\"reply_id\":%u,\"last_error\":%d,"
+        "\"poll_ok\":%s,\"poll_req_id\":%u,\"poll_reply_id\":%u,"
+        "\"poll_fallback\":%s,\"poll_result\":\"%s\"}\r\n%s\r\n",
+        c->dev_sn,s_modem_sn,s_imei,mac,mode_name(c),c->ble_name,snap->actual,
+        s_source,snap->state,snap->online?1U:0U,snap->conn_flags?"true":"false",
+        (unsigned)snap->conn_flags,(unsigned)age_ms,
+        snap->ext_supported?"true":"false",ae10,s_ctrl_token,
+        (unsigned)snap->reply_id,snap->error,
+        (is_poll && poll_ok)?"true":"false",(unsigned)poll_req_id,(unsigned)poll_reply_id,
+        poll_fallback?"true":"false",poll_result?poll_result:"SNAPSHOT",
+        (!is_poll || poll_ok)?"OK":"ERROR");
 }
 rt_bool_t bt_identity_command_ch(const char *command,char *out,rt_size_t cap,int from_ble) {
     const char *value=RT_NULL;int action=0;param_bt_config_t c;rt_err_t result=RT_EOK;
+    rt_bool_t poll_ok=RT_FALSE,poll_fallback=RT_FALSE;
+    rt_uint16_t poll_req_id=0U,poll_reply_id=0U;
+    const char *poll_result="SNAPSHOT";
+    bt_ident_snap_t local_snap;
+    const bt_ident_snap_t *view_snap=&local_snap;
     if (!strcmp(command,"AT+MCUBTNAME?") || !strcmp(command,"AT+MCUBTNAME")) action=1;
     else if (!strncmp(command,"AT+MCUBTNAME=",13)) {action=2;value=command+13;}
     else if (!strcmp(command,"AT+MCUBTNAMEAUTO")) action=3;
@@ -185,20 +270,64 @@ rt_bool_t bt_identity_command_ch(const char *command,char *out,rt_size_t cap,int
     if (action==2 && !btn_valid(value,31)) {
         rt_snprintf(out,cap,"\r\n+MCUERROR:1\r\nERROR\r\n");return RT_TRUE;
     }
-    if (action==6 && hw_power_bt_get()) {
-        rt_uint16_t req_id,fb_id;
+    if (action==6) {
+        rt_uint16_t req_id=0U,fb_id=0U;
         rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);
-        req_id=++s_sequence;if (!req_id) req_id=++s_sequence;
-        s_waiting=req_id;s_waiting_ext=RT_TRUE;s_ext_supported=RT_FALSE;
-        memset(s_ae10,0,sizeof(s_ae10));
-        rt_mutex_release(&s_name_lock);
-        if (ble_management_send(NTNL_INFO_EXT,req_id,RT_NULL,0U) && !wait_for_reply_id(req_id,30U)) {
-            /* Fallback to legacy NTNL_INFO so older AC63 firmware stays online while reporting ae10_supported=false. */
-            rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);
-            fb_id=++s_sequence;if (!fb_id) fb_id=++s_sequence;
-            s_waiting=fb_id;s_waiting_ext=RT_FALSE;
+        if (s_poll_busy) {
+            poll_result="PREEMPTED";
             rt_mutex_release(&s_name_lock);
-            if (ble_management_send(NTNL_INFO,fb_id,RT_NULL,0U)) (void)wait_for_reply_id(fb_id,20U);
+        } else if (!hw_power_bt_get()) {
+            poll_result="POWER_OFF";
+            rt_mutex_release(&s_name_lock);
+        } else {
+            s_poll_busy=RT_TRUE;
+            req_id=next_seq_locked();
+            poll_req_id=req_id;
+            s_poll_req_id=req_id;
+            s_poll_done=RT_FALSE;
+            s_poll_matched=RT_FALSE;
+            s_waiting=req_id;s_waiting_ext=RT_TRUE;s_ext_supported=RT_FALSE;
+            memset(s_ae10,0,sizeof(s_ae10));
+            rt_mutex_release(&s_name_lock);
+            if (!ble_management_send(NTNL_INFO_EXT,req_id,RT_NULL,0U)) {
+                poll_result="TX_FAIL";
+            } else if (wait_for_poll_result(req_id,30U,&poll_result)) {
+                poll_ok=RT_TRUE;
+                poll_reply_id=req_id;
+            } else if (!strcmp(poll_result,"TIMEOUT")) {
+                /* Fallback to legacy NTNL_INFO only when EXT timed out on an older AC63 firmware. */
+                rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);
+                if (!hw_power_bt_get()) {
+                    poll_result="POWER_OFF";
+                    rt_mutex_release(&s_name_lock);
+                } else if (s_poll_req_id!=req_id) {
+                    poll_result="PREEMPTED";
+                    rt_mutex_release(&s_name_lock);
+                } else {
+                    poll_fallback=RT_TRUE;
+                    fb_id=next_seq_locked();
+                    poll_req_id=fb_id;
+                    s_poll_req_id=fb_id;
+                    s_poll_done=RT_FALSE;
+                    s_poll_matched=RT_FALSE;
+                    s_waiting=fb_id;s_waiting_ext=RT_FALSE;
+                    rt_mutex_release(&s_name_lock);
+                    if (!ble_management_send(NTNL_INFO,fb_id,RT_NULL,0U)) {
+                        poll_result="TX_FAIL";
+                    } else if (wait_for_poll_result(fb_id,20U,&poll_result)) {
+                        poll_ok=RT_TRUE;
+                        poll_reply_id=fb_id;
+                    }
+                }
+            }
+            rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);
+            if (poll_ok) {
+                local_snap=s_poll_snap;
+            }
+            if (poll_req_id && s_waiting==poll_req_id) {s_waiting=0;s_waiting_ext=RT_FALSE;}
+            s_poll_req_id=0U;
+            s_poll_busy=RT_FALSE;
+            rt_mutex_release(&s_name_lock);
         }
     }
     rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);param_get_bt_snapshot(&c);
@@ -216,7 +345,12 @@ rt_bool_t bt_identity_command_ch(const char *command,char *out,rt_size_t cap,int
     } else if (action==4) s_refresh=RT_TRUE;
     if (result!=RT_EOK) rt_snprintf(out,cap,"\r\n+MCUERROR:3\r\nERROR\r\n");
     else if (action==5 || action==6) {
-        format_ident_locked(&c,out,cap);
+        if (action!=6 || !poll_ok) {
+            capture_live_snap_locked(&local_snap);
+        }
+        view_snap=&local_snap;
+        format_ident_view(&c,view_snap,action==6?RT_TRUE:RT_FALSE,poll_ok,
+                          poll_req_id,poll_reply_id,poll_fallback,poll_result,out,cap);
     }
     else {
         param_get_bt_snapshot(&c);compute_locked(&c);snapshot_locked(out,cap);
@@ -234,7 +368,12 @@ void bt_identity_poll(char *response,rt_size_t response_size) {
     {
         param_bt_config_t c;rt_uint8_t payload[36],kind;rt_uint16_t id,len=0;
         rt_bool_t read_identity=RT_FALSE;rt_tick_t now=rt_tick_get();
-        rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);param_get_bt_snapshot(&c);
+        rt_mutex_take(&s_name_lock,RT_WAITING_FOREVER);
+        if (s_poll_busy) {
+            rt_mutex_release(&s_name_lock);
+            return;
+        }
+        param_get_bt_snapshot(&c);
         if (s_waiting && (now-s_last_reply)>rt_tick_from_millisecond(6000)) s_waiting=0;
         if ((now-s_last_reply)>rt_tick_from_millisecond(8000)) {
             s_online=RT_FALSE;s_actual[0]=0;s_conn_flags=0;
@@ -250,7 +389,7 @@ void bt_identity_poll(char *response,rt_size_t response_size) {
             kind=NTNL_SET_NAME;put32(payload,s_revision);len=(rt_uint16_t)strlen(c.ble_name);
             memcpy(payload+4,c.ble_name,len);len+=4;
         }
-        id=++s_sequence;if (!id) id=++s_sequence;s_waiting=id;s_waiting_ext=RT_FALSE;
+        id=next_seq_locked();s_waiting=id;s_waiting_ext=RT_FALSE;
         /* Start an independent request timeout; do not reset link liveness. */
         rt_mutex_release(&s_name_lock);
         if (hw_power_bt_get()) ble_management_send(kind,id,payload,len);

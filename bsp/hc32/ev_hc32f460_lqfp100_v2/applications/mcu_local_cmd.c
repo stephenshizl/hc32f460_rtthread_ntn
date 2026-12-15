@@ -761,7 +761,7 @@ static rt_bool_t handle_gnss_time(const char *cmd, char *out, rt_size_t out_size
             cmd_error(out, out_size, 5);
             return RT_TRUE;
         }
-        pres = gnss_probe_uart(&probe, 1000U);
+        pres = gnss_probe_uart(&probe, 1500U);
         if (pres == -RT_EBUSY)
         {
             cmd_error(out, out_size, 6);

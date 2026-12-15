@@ -68,6 +68,7 @@ static volatile rt_err_t        _cmd_status        = -RT_ETIMEOUT;
 static char                    *_cmd_resp_buf       = RT_NULL;
 static rt_size_t                _cmd_resp_size      = 0U;
 static rt_size_t                _cmd_resp_index     = 0U;
+static const char *volatile     _cmd_match_prefix   = RT_NULL;
 static volatile rt_bool_t       _configured        = RT_FALSE;
 static volatile rt_bool_t       _cfg_pending       = RT_FALSE;
 static volatile rt_bool_t       _rx_accepting      = RT_TRUE;
@@ -745,6 +746,30 @@ static rt_bool_t gnss_line_is_navigation_nmea(const char *line, rt_uint16_t leng
     return RT_FALSE;
 }
 
+static rt_bool_t gnss_probe_line_has_payload(const char *line, rt_uint16_t length, const char *prefix)
+{
+    rt_size_t plen;
+    rt_uint16_t i;
+
+    if (line == RT_NULL || prefix == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    plen = rt_strlen(prefix);
+    if (plen == 0U || (rt_size_t)length <= plen || rt_strncmp(line, prefix, plen) != 0)
+    {
+        return RT_FALSE;
+    }
+    for (i = (rt_uint16_t)plen; i < length && line[i] != '*'; i++)
+    {
+        if (line[i] != ' ' && line[i] != '\t')
+        {
+            return RT_TRUE;
+        }
+    }
+    return RT_FALSE;
+}
+
 static void gnss_command_process_line(const char *line, rt_uint16_t length)
 {
     rt_size_t copy_len;
@@ -771,7 +796,8 @@ static void gnss_command_process_line(const char *line, rt_uint16_t length)
         _cmd_resp_buf[_cmd_resp_index] = '\0';
     }
 
-    if (length >= 3U && rt_strncmp(line, "$OK", 3U) == 0)
+    if ((length >= 3U && rt_strncmp(line, "$OK", 3U) == 0) ||
+        gnss_probe_line_has_payload(line, length, _cmd_match_prefix))
     {
         _cmd_status = RT_EOK;
         _cmd_waiting = RT_FALSE;
@@ -785,9 +811,10 @@ static void gnss_command_process_line(const char *line, rt_uint16_t length)
     }
 }
 
-static rt_err_t gnss_exec_body_gen(const char *body, char *response,
-                                   rt_size_t response_size, rt_uint32_t timeout_ms,
-                                   rt_bool_t check_gen, rt_uint32_t expected_gen)
+static rt_err_t gnss_exec_body_gen_ex(const char *body, const char *match_prefix,
+                                      char *response, rt_size_t response_size,
+                                      rt_uint32_t timeout_ms, rt_bool_t check_gen,
+                                      rt_uint32_t expected_gen)
 {
     char frame[GNSS_CFG_CMD_MAX_SZ];
     rt_uint8_t checksum = 0U;
@@ -838,6 +865,7 @@ static rt_err_t gnss_exec_body_gen(const char *body, char *response,
     {
         response[0] = '\0';
     }
+    _cmd_match_prefix = match_prefix;
     _cmd_status = -RT_ETIMEOUT;
     _cmd_waiting = RT_TRUE;
 
@@ -857,11 +885,25 @@ static rt_err_t gnss_exec_body_gen(const char *body, char *response,
         result = -RT_ETIMEOUT;
     }
 
+    _cmd_match_prefix = RT_NULL;
     _cmd_resp_buf = RT_NULL;
     _cmd_resp_size = 0U;
     _cmd_resp_index = 0U;
     rt_mutex_release(&_mutex_cmd);
     return result;
+}
+
+static rt_err_t gnss_exec_body_gen(const char *body, char *response,
+                                   rt_size_t response_size, rt_uint32_t timeout_ms,
+                                   rt_bool_t check_gen, rt_uint32_t expected_gen)
+{
+    const char *match_prefix = RT_NULL;
+    if (body != RT_NULL && rt_strcmp(body, "CFGSYS") == 0)
+    {
+        match_prefix = "$CFGSYS,";
+    }
+    return gnss_exec_body_gen_ex(body, match_prefix, response, response_size,
+                                 timeout_ms, check_gen, expected_gen);
 }
 
 static rt_err_t gnss_configure_all_gen(rt_uint32_t cfg_gen)
@@ -966,20 +1008,22 @@ rt_bool_t gnss_is_configured(void)
     return configured;
 }
 
-rt_bool_t gnss_parse_cfgsys_probe_resp(const char *resp, char *out_reply, rt_size_t out_cap)
+static rt_bool_t gnss_extract_query_reply(const char *resp, const char *msg_head,
+                                            char *out_reply, rt_size_t out_cap)
 {
     const char *p = resp;
+    rt_size_t head_len;
     rt_bool_t has_data = RT_FALSE;
-    rt_bool_t has_ok = RT_FALSE;
 
     if (out_reply != RT_NULL && out_cap > 0U)
     {
         out_reply[0] = '\0';
     }
-    if (resp == RT_NULL || resp[0] == '\0')
+    if (resp == RT_NULL || resp[0] == '\0' || msg_head == RT_NULL)
     {
         return RT_FALSE;
     }
+    head_len = rt_strlen(msg_head);
 
     while (*p != '\0')
     {
@@ -990,13 +1034,13 @@ rt_bool_t gnss_parse_cfgsys_probe_resp(const char *resp, char *out_reply, rt_siz
             eol++;
         }
         len = (rt_size_t)(eol - p);
-        if (len >= 8U && rt_strncmp(p, "$CFGSYS", 7U) == 0 &&
-            (p[7] == ',' || p[7] == ' ' || p[7] == ':'))
+        if (len > head_len && rt_strncmp(p, msg_head, head_len) == 0 &&
+            (p[head_len] == ',' || p[head_len] == ' ' || p[head_len] == ':'))
         {
             rt_size_t copy_i = 0U;
             rt_size_t src_i;
-            /* Require non-empty data after separator; bare echoed $CFGSYS*1B is rejected. */
-            for (src_i = 8U; src_i < len && p[src_i] != '*'; src_i++)
+            /* Require non-empty payload after separator; echoed $CMD*XX has '*' here and fails. */
+            for (src_i = head_len + 1U; src_i < len && p[src_i] != '*'; src_i++)
             {
                 char ch = p[src_i];
                 if (ch != ' ' && ch != '\t')
@@ -1013,11 +1057,10 @@ rt_bool_t gnss_parse_cfgsys_probe_resp(const char *resp, char *out_reply, rt_siz
             {
                 out_reply[copy_i] = '\0';
             }
-        }
-        else if (len >= 3U && rt_strncmp(p, "$OK", 3U) == 0 &&
-                 (len == 3U || p[3] == '*' || p[3] == ',' || p[3] == ' '))
-        {
-            has_ok = RT_TRUE;
+            if (has_data)
+            {
+                return RT_TRUE;
+            }
         }
         p = eol;
         while (*p == '\r' || *p == '\n')
@@ -1025,7 +1068,12 @@ rt_bool_t gnss_parse_cfgsys_probe_resp(const char *resp, char *out_reply, rt_siz
             p++;
         }
     }
-    return (has_data && has_ok) ? RT_TRUE : RT_FALSE;
+    return RT_FALSE;
+}
+
+rt_bool_t gnss_parse_cfgsys_probe_resp(const char *resp, char *out_reply, rt_size_t out_cap)
+{
+    return gnss_extract_query_reply(resp, "$CFGSYS", out_reply, out_cap);
 }
 
 rt_err_t gnss_probe_uart(gnss_probe_result_t *out, rt_uint32_t timeout_ms)
@@ -1034,6 +1082,7 @@ rt_err_t gnss_probe_uart(gnss_probe_result_t *out, rt_uint32_t timeout_ms)
     rt_tick_t t0;
     rt_err_t result;
     rt_uint32_t wait_ms = (timeout_ms == 0U) ? GNSS_CFG_TIMEOUT_MS : timeout_ms;
+    rt_uint32_t step_ms = (wait_ms >= 900U) ? (wait_ms / 3U) : 300U;
 
     if (out == RT_NULL)
     {
@@ -1053,8 +1102,52 @@ rt_err_t gnss_probe_uart(gnss_probe_result_t *out, rt_uint32_t timeout_ms)
     }
 
     t0 = rt_tick_get();
-    result = gnss_exec_body_gen("CFGSYS", response, sizeof(response),
-                                wait_ms, RT_TRUE, _power_gen);
+    /* 1. Try standard Unicore $CFGSYS*1B query (no $OK tail assumed). */
+    result = gnss_exec_body_gen_ex("CFGSYS", "$CFGSYS,", response, sizeof(response),
+                                   step_ms, RT_TRUE, _power_gen);
+    if (result == RT_EOK &&
+        gnss_parse_cfgsys_probe_resp(response, out->reply, sizeof(out->reply)))
+    {
+        out->rtt_ms = (rt_uint32_t)(((rt_uint64_t)(rt_tick_get() - t0) * 1000U) /
+                                    RT_TICK_PER_SECOND);
+        out->ok = RT_TRUE;
+        out->stage = "OK";
+        return RT_EOK;
+    }
+
+    /* 2. Fallback to $PDTINFO*62 query if CFGSYS readback is unsupported on module FW. */
+    if (result == -RT_ETIMEOUT || result == RT_EOK)
+    {
+        result = gnss_exec_body_gen_ex("PDTINFO", "$PDTINFO,", response, sizeof(response),
+                                       step_ms, RT_TRUE, _power_gen);
+        if (result == RT_EOK &&
+            gnss_extract_query_reply(response, "$PDTINFO", out->reply, sizeof(out->reply)))
+        {
+            out->rtt_ms = (rt_uint32_t)(((rt_uint64_t)(rt_tick_get() - t0) * 1000U) /
+                                        RT_TICK_PER_SECOND);
+            out->ok = RT_TRUE;
+            out->stage = "OK";
+            return RT_EOK;
+        }
+    }
+
+    /* 3. Final non-resetting idempotent UART2 round-trip ($CFGMSG,0,0,1 -> $OK). */
+    if (result == -RT_ETIMEOUT || result == RT_EOK)
+    {
+        result = gnss_exec_body_gen_ex("CFGMSG,0,0,1", RT_NULL, response, sizeof(response),
+                                       step_ms, RT_TRUE, _power_gen);
+        if (result == RT_EOK)
+        {
+            rt_strncpy(out->reply, "CFGMSG,0,0,1:$OK", sizeof(out->reply) - 1U);
+            out->reply[sizeof(out->reply) - 1U] = '\0';
+            out->rtt_ms = (rt_uint32_t)(((rt_uint64_t)(rt_tick_get() - t0) * 1000U) /
+                                        RT_TICK_PER_SECOND);
+            out->ok = RT_TRUE;
+            out->stage = "OK";
+            return RT_EOK;
+        }
+    }
+
     out->rtt_ms = (rt_uint32_t)(((rt_uint64_t)(rt_tick_get() - t0) * 1000U) /
                                 RT_TICK_PER_SECOND);
     if (result == -RT_EBUSY)
@@ -1072,14 +1165,8 @@ rt_err_t gnss_probe_uart(gnss_probe_result_t *out, rt_uint32_t timeout_ms)
         out->stage = "CMD_FAIL";
         return result;
     }
-    if (!gnss_parse_cfgsys_probe_resp(response, out->reply, sizeof(out->reply)))
-    {
-        out->stage = "BAD_RESPONSE";
-        return -RT_EIO;
-    }
-    out->ok = RT_TRUE;
-    out->stage = "OK";
-    return RT_EOK;
+    out->stage = "BAD_RESPONSE";
+    return -RT_EIO;
 }
 
 rt_err_t gnss_power_set(rt_bool_t on)

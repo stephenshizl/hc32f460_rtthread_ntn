@@ -252,6 +252,7 @@ static rt_bool_t handle_mode(const char *, char *, rt_size_t);
 static rt_bool_t handle_flash_info(const char *, char *, rt_size_t);
 static rt_bool_t handle_flash_test(const char *, char *, rt_size_t, mcu_cmd_channel_t);
 static rt_bool_t handle_module_power(const char *, char *, rt_size_t, mcu_cmd_channel_t);
+static rt_bool_t gnss_extract_query_reply(const char *, const char *, char *, rt_size_t);
 rt_bool_t gnss_parse_cfgsys_probe_resp(const char *, char *, rt_size_t);
 void mcu_local_cmd_apply_reboot(const mcu_cmd_action_t *);
 static int mcu_local_cmd_execute_ex(const rt_uint8_t *s, rt_size_t n, char *r,
@@ -699,9 +700,13 @@ int main(void) {
         assert(strstr(flash_resp, "+MCUERROR:6"));
         app_flash_op_release();
 
-        /* 7. GNSS $CFGSYS*1B probe response parser: accepts data+$OK, rejects echoed request / $OK-only / empty data */
+        /* 7. GNSS NPL query/probe response parser: accepts data with or without $OK, rejects echoed request / $OK-only / empty data */
         assert(gnss_parse_cfgsys_probe_resp("$CFGSYS,h11*52\r\n$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_TRUE);
         assert(strcmp(gnss_reply, "h11") == 0);
+        assert(gnss_parse_cfgsys_probe_resp("$CFGSYS,h11*52\r\n", gnss_reply, sizeof(gnss_reply)) == RT_TRUE);
+        assert(strcmp(gnss_reply, "h11") == 0);
+        assert(gnss_extract_query_reply("$PDTINFO,UM220,G1B1,V4.1*55\r\n", "$PDTINFO", gnss_reply, sizeof(gnss_reply)) == RT_TRUE);
+        assert(strcmp(gnss_reply, "UM220,G1B1,V4.1") == 0);
         assert(gnss_parse_cfgsys_probe_resp("$CFGSYS*1B\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
         assert(gnss_parse_cfgsys_probe_resp("$CFGSYS*1B\r\n$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
         assert(gnss_parse_cfgsys_probe_resp("$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
@@ -733,7 +738,7 @@ def main():
     for fn in ("app_flash_op_try_acquire", "app_flash_op_release", "app_flash_op_is_busy",
                "app_flash_get_last_test", "flash_hash64", "app_flash_test_spare_top64"):
         code += function(flash_source, fn)
-    code += function(gnss_source, "gnss_parse_cfgsys_probe_resp")
+    code += function(gnss_source, "gnss_extract_query_reply") + function(gnss_source, "gnss_parse_cfgsys_probe_resp")
     code += function(local, "cmd_error") + function(local, "parse_u32") + function(local, "cmd_is_query") + function(local, "cmd_set_value") + function(local, "persisted_text") + function(local, "handle_round_token") + function(local, "handle_mode") + function(local, "handle_flash_info") + function(local, "handle_flash_test") + function(local, "handle_module_power") + function(local, "handle_reboot") + function(local, "mcu_local_cmd_apply_reboot")
     code += function(router, "maint_local_command")
     code += "\n".join(function(ble, n) for n in (
