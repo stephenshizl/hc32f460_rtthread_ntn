@@ -71,7 +71,8 @@ static void param_set_defaults(param_config_t *cfg)
 rt_bool_t param_baud_is_valid(rt_uint32_t baud)
 {
     return (baud == 9600U || baud == 19200U || baud == 38400U ||
-            baud == 57600U || baud == 115200U) ? RT_TRUE : RT_FALSE;
+            baud == 57600U || baud == 115200U ||
+            baud == 128000U || baud == 256000U) ? RT_TRUE : RT_FALSE;
 }
 
 static rt_bool_t param_ipv4_is_valid(const char *text)
@@ -235,6 +236,11 @@ static rt_err_t param_finish_update(const param_config_t *before, param_save_pol
     }
     rt_mutex_release(&s_param_lock);
     return result;
+}
+
+const param_config_t *param_get_active(void)
+{
+    return &s_config;
 }
 
 void param_get_snapshot(param_config_t *out_config)

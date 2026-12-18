@@ -15,6 +15,14 @@ void pc_maint_init(pc_maint_ctx_t *ctx)
     memset(ctx, 0, sizeof(*ctx));
 }
 
+void pc_maint_set_exit_guard(pc_maint_ctx_t *ctx, pc_maint_allow_exit_cb can_exit,
+                             void *user)
+{
+    if (ctx == NULL) return;
+    ctx->can_exit = can_exit;
+    ctx->can_exit_user = user;
+}
+
 void pc_maint_reset(pc_maint_ctx_t *ctx, const pc_maint_callbacks_t *cb,
                     int replay_candidate)
 {
@@ -24,6 +32,29 @@ void pc_maint_reset(pc_maint_ctx_t *ctx, const pc_maint_callbacks_t *cb,
     ctx->state = PC_MAINT_RAW;
     ctx->length = 0U;
     ctx->skip_next_lf = 0U;
+}
+
+void pc_maint_discard_partial(pc_maint_ctx_t *ctx, uint32_t now_ms)
+{
+    if (ctx == NULL)
+    {
+        return;
+    }
+    if (ctx->state == PC_MAINT_SESSION || ctx->state == PC_MAINT_DRAIN)
+    {
+        ctx->state = PC_MAINT_SESSION;
+        ctx->length = 0U;
+        ctx->skip_next_lf = 0U;
+        ctx->session_activity_ms = now_ms;
+    }
+}
+
+void pc_maint_touch_session(pc_maint_ctx_t *ctx, uint32_t now_ms)
+{
+    if (ctx != NULL && pc_maint_active(ctx))
+    {
+        ctx->session_activity_ms = now_ms;
+    }
 }
 
 int pc_maint_active(const pc_maint_ctx_t *ctx)
@@ -192,7 +223,8 @@ void pc_maint_input(pc_maint_ctx_t *ctx, const uint8_t *bytes, size_t len,
                                 cb->command(cb->user, ctx->candidate, cmd_len);
                             ctx->length = 0U;
                             ctx->skip_next_lf = 1U;
-                            if (exit) ctx->state = PC_MAINT_RAW;
+                            if (exit && (ctx->can_exit == NULL || ctx->can_exit(ctx->can_exit_user)))
+                                ctx->state = PC_MAINT_RAW;
                         }
                     }
                 }

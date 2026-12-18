@@ -93,6 +93,15 @@ typedef enum
     NTN_SERVICE_WAIT_GNSS
 } ntn_service_state_t;
 
+typedef enum
+{
+    NTN_LEO_UNCHECKED = 0,
+    NTN_LEO_VERIFYING,
+    NTN_LEO_READY,
+    NTN_LEO_REBOOTING,
+    NTN_LEO_FAILED
+} ntn_leo_state_t;
+
 typedef struct
 {
     ntn_service_state_t state;
@@ -104,6 +113,9 @@ typedef struct
     rt_uint32_t unknown_result_count;
     rt_uint32_t downlink_count;
     rt_uint32_t downlink_parse_errors;
+    ntn_leo_state_t leo_state;
+    rt_int32_t leo_error;
+    rt_uint32_t boot_gen;
 } ntn_service_status_t;
 
 typedef struct
@@ -211,6 +223,7 @@ rt_bool_t ntn_bridge_is_enabled(void);
  * @param len  Length of buffer
  */
 void ntn_bridge_process_pc_data(const rt_uint8_t *data, rt_size_t len);
+void ntn_at_line_discard_partial(void);
 
 /**
  * @brief Send UDP hex payload over satellite network via MS150

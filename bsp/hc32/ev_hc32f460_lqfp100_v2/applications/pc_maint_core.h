@@ -26,6 +26,7 @@ typedef enum {
 
 typedef void (*pc_maint_raw_cb)(void *user, const uint8_t *bytes, size_t len);
 typedef void (*pc_maint_cmd_cb)(void *user, const uint8_t *line, size_t len);
+typedef int (*pc_maint_allow_exit_cb)(void *user);
 
 typedef struct {
     pc_maint_raw_cb raw;
@@ -42,15 +43,21 @@ typedef struct {
     size_t length;
     uint8_t ever_received;
     uint8_t skip_next_lf;
+    pc_maint_allow_exit_cb can_exit;
+    void *can_exit_user;
 } pc_maint_ctx_t;
 
 void pc_maint_init(pc_maint_ctx_t *ctx);
+void pc_maint_set_exit_guard(pc_maint_ctx_t *ctx, pc_maint_allow_exit_cb can_exit,
+                             void *user);
 void pc_maint_poll(pc_maint_ctx_t *ctx, uint32_t now_ms, int enabled,
                    const pc_maint_callbacks_t *cb);
 void pc_maint_input(pc_maint_ctx_t *ctx, const uint8_t *bytes, size_t len,
                     uint32_t now_ms, int enabled, const pc_maint_callbacks_t *cb);
 void pc_maint_reset(pc_maint_ctx_t *ctx, const pc_maint_callbacks_t *cb,
                     int replay_candidate);
+void pc_maint_discard_partial(pc_maint_ctx_t *ctx, uint32_t now_ms);
+void pc_maint_touch_session(pc_maint_ctx_t *ctx, uint32_t now_ms);
 int pc_maint_active(const pc_maint_ctx_t *ctx);
 
 #endif

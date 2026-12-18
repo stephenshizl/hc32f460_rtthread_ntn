@@ -66,6 +66,15 @@ int main(void)
     assert(param_set_ports(8000, 0, PARAM_SAVE_BEST_EFFORT) == PARAM_APPLIED_VOLATILE);
     assert(param_set_work_mode(1, PARAM_SAVE_BEST_EFFORT) == PARAM_APPLIED_VOLATILE);
     assert(param_set_rs232_baud(115200, PARAM_SAVE_BEST_EFFORT) == PARAM_APPLIED_VOLATILE);
+    assert(param_baud_is_valid(128000) && param_baud_is_valid(256000));
+    assert(!param_baud_is_valid(128001) && !param_baud_is_valid(230400) && !param_baud_is_valid(256001));
+    assert(param_set_rs232_baud(128000, PARAM_SAVE_BEST_EFFORT) == PARAM_APPLIED_VOLATILE);
+    assert(s_config.rs232_baud == 128000);
+    assert(param_set_rs232_baud(256000, PARAM_SAVE_BEST_EFFORT) == PARAM_APPLIED_VOLATILE);
+    assert(s_config.rs232_baud == 256000);
+    assert(param_set_rs232_baud(230400, PARAM_SAVE_BEST_EFFORT) == -RT_EINVAL);
+    assert(s_config.rs232_baud == 256000);
+    assert(param_set_rs232_baud(115200, PARAM_SAVE_BEST_EFFORT) == PARAM_APPLIED_VOLATILE);
     assert(param_config_is_valid(&s_config) && !s_persisted_config);
     assert(s_config.work_mode == 1 && s_config.rs232_baud == 115200);
     assert(s_config.remote_port == 8000 && strcmp(s_config.host, "example.org") == 0);
@@ -76,11 +85,15 @@ int main(void)
     s_param_part = &partition;
     assert(param_set_work_mode(1, PARAM_SAVE_BEST_EFFORT) == RT_EOK);
     assert(s_persisted_config && s_config.revision == 1);
+    assert(param_set_rs232_baud(128000, PARAM_SAVE_BEST_EFFORT) == RT_EOK);
+    assert(s_config.rs232_baud == 128000 && s_config.revision == 2);
+    assert(param_set_rs232_baud(256000, PARAM_SAVE_BEST_EFFORT) == RT_EOK);
+    assert(s_config.rs232_baud == 256000 && s_config.revision == 3);
     assert(fal_partition_read(&partition, 4096, (uint8_t *)&saved, sizeof(saved)) == sizeof(saved));
-    assert(param_config_is_valid(&saved) && saved.work_mode == 1);
+    assert(param_config_is_valid(&saved) && saved.work_mode == 1 && saved.rs232_baud == 256000);
     flash_writable = 0;
     assert(param_set_work_mode(0, PARAM_SAVE_BEST_EFFORT) == PARAM_APPLIED_VOLATILE);
-    assert(!s_persisted_config && s_config.work_mode == 0 && s_config.revision == 1);
+    assert(!s_persisted_config && s_config.work_mode == 0 && s_config.revision == 3);
     assert(memcmp(&saved, nv + 4096, sizeof(saved)) == 0 && !s_param_lock.held);
     {
         rt_uint8_t boot_mode = 99U;

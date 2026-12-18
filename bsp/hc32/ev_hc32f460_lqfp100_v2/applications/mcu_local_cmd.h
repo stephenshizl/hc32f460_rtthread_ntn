@@ -13,13 +13,17 @@ typedef enum
     MCU_CMD_ACTION_EXIT_PC_CONFIG,
     MCU_CMD_ACTION_REBOOT,
     MCU_CMD_ACTION_OTA_BOOT,
-    MCU_CMD_ACTION_NTN_UPGRADE
+    MCU_CMD_ACTION_NTN_UPGRADE,
+    MCU_CMD_ACTION_BAUD_PROBE_ENTER,
+    MCU_CMD_ACTION_BAUD_PROBE_RESTORE
 } mcu_cmd_action_type_t;
 
 typedef struct
 {
     mcu_cmd_action_type_t type;
     rt_uint32_t value;
+    char sid[12];
+    rt_uint32_t txn_seq;
 } mcu_cmd_action_t;
 
 typedef enum
@@ -47,5 +51,12 @@ void mcu_local_cmd_complete_baud(rt_uint32_t baud, rt_bool_t port_ready,
 
 /* Call only after sending the command response, in thread context. */
 void mcu_local_cmd_apply_reboot(const mcu_cmd_action_t *action);
+
+/* Execute deferred RS232 baud-probe switch/restore and run periodic timeout poll. */
+void mcu_local_cmd_apply_baud_probe(const mcu_cmd_action_t *action,
+                                    char *response, rt_size_t response_size);
+void mcu_local_cmd_baud_probe_poll(void);
+rt_bool_t mcu_local_cmd_baud_probe_is_idle(void);
+rt_bool_t mcu_local_cmd_baud_probe_is_active(void);
 
 #endif /* __MCU_LOCAL_CMD_H__ */

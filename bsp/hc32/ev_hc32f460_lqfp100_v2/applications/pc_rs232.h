@@ -59,7 +59,7 @@ rt_size_t pc_rs232_send_str(const char *str);
 
 /**
  * @brief Set RS232 baudrate dynamically
- * @param baud_rate Supported rates: 9600, 19200, 38400, 57600, 115200
+ * @param baud_rate Supported rates: 9600, 19200, 38400, 57600, 115200, 128000, 256000
  * @return RT_EOK on success, -RT_ERROR on failure
  */
 rt_err_t pc_rs232_set_baudrate(rt_uint32_t baud_rate);
@@ -70,6 +70,23 @@ rt_err_t pc_rs232_set_baudrate(rt_uint32_t baud_rate);
 rt_uint32_t pc_rs232_get_baudrate(void);
 rt_bool_t pc_rs232_is_idle(rt_uint32_t quiet_ms);
 rt_bool_t pc_rs232_wait_tx_complete(rt_uint32_t timeout_ms);
+void pc_rs232_flush_rx(void);
+typedef rt_bool_t (*pc_rs232_reconfig_guard_t)(void *ctx);
+rt_err_t pc_rs232_send_and_reconfig(const void *buf, rt_size_t len,
+                                    rt_uint32_t new_baud, rt_uint32_t tx_wait_ms,
+                                    rt_bool_t *out_written, rt_bool_t *out_reconfigured);
+rt_err_t pc_rs232_send_and_reconfig_ex(const void *buf, rt_size_t len,
+                                       rt_uint32_t new_baud, rt_uint32_t orig_baud,
+                                       rt_uint32_t tx_wait_ms,
+                                       rt_bool_t *out_written, rt_bool_t *out_reconfigured,
+                                       rt_bool_t *out_reconfig_attempted, rt_bool_t *out_reverted);
+rt_err_t pc_rs232_send_and_reconfig_guarded(const void *buf, rt_size_t len,
+                                            rt_uint32_t new_baud, rt_uint32_t orig_baud,
+                                            rt_uint32_t tx_wait_ms,
+                                            pc_rs232_reconfig_guard_t pre_switch_guard,
+                                            void *guard_ctx,
+                                            rt_bool_t *out_written, rt_bool_t *out_reconfigured,
+                                            rt_bool_t *out_reconfig_attempted, rt_bool_t *out_reverted);
 
 /**
  * @brief Enable or disable loopback echo test mode

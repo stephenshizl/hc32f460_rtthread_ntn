@@ -400,8 +400,15 @@ static int hc32_putc(struct rt_serial_device *serial, char c)
     }
     else
     {
-        /* Polling mode. */
-        while (USART_GetStatus(uart->config->Instance, USART_FLAG_TX_EMPTY) != SET);
+        /* Polling mode: bounded wait so a stalled peripheral cannot hang TX indefinitely. */
+        rt_uint32_t timeout = 2000000U;
+        while (USART_GetStatus(uart->config->Instance, USART_FLAG_TX_EMPTY) != SET)
+        {
+            if (--timeout == 0U)
+            {
+                return -1;
+            }
+        }
     }
     USART_WriteData(uart->config->Instance, c);
 

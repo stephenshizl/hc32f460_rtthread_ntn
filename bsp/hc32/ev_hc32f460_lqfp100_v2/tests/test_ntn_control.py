@@ -23,11 +23,16 @@ def function(source, name):
 
 
 NTN_FUNCTIONS = [
+    "ntn_arm_expected_rdy", "ntn_clear_expected_rdy", "ntn_clear_expected_rdy_if",
+    "ntn_handle_rdy_generation_lockfree", "ntn_snapshot_gens",
+    "service_on_modem_rdy", "service_set_leo_status", "service_set_state",
     "ntn_command_receive", "ntn_debug_lock_release", "ntn_debug_lock_is_held",
     "ntn_prepare_pc_uart", "at_line_dispatch", "ntn_rx_thread_entry",
     "at_line_reset_locked", "at_line_timeout_entry",
     "at_line_timeout_process", "ntn_exec_cmd_locked", "ntn_command_recover_locked",
-    "ntn_exec_cmd_internal", "ntn_exec_cmd", "ntn_debug_exec_cmd", "ntn_at",
+    "ntn_exec_cmd_internal", "ntn_exec_cmd_gen2", "ntn_exec_cmd", "ntn_debug_exec_cmd",
+    "service_hash_bytes", "service_config_key",
+    "service_exec", "service_reboot_profile", "service_ensure_leo_mode1", "ntn_service_is_send_ready", "ntn_at",
     "ntn_power_set_internal", "ntn_power_set_checked",
 ]
 POWER_FUNCTIONS = ["ntn_power_on", "hw_reset_ntn", "hw_ntn_start_mode", "hw_power_ntn_set",
@@ -46,7 +51,6 @@ typedef int rt_err_t;
 typedef size_t rt_size_t;
 typedef uint8_t rt_uint8_t;
 typedef uint16_t rt_uint16_t;
-typedef uint32_t rt_uint32_t;
 typedef uint64_t rt_uint64_t;
 typedef int32_t rt_int32_t;
 typedef uint32_t rt_tick_t;
@@ -97,6 +101,7 @@ static rt_bool_t ntn_upgrade_route_rx(const rt_uint8_t *bytes, rt_size_t length)
 #define PIN_MODE_OUTPUT 1
 #define PARAM_MODE_AT_PASSTHROUGH 0
 #define PARAM_MODE_RAW_UPLINK 1
+#define PARAM_TRANSFER_RAW 0
 #define PARAM_SAVE_RAM_ONLY 0
 #define PARAM_SAVE_REQUIRED 1
 #define PARAM_SAVE_BEST_EFFORT 2
@@ -110,10 +115,40 @@ typedef int rt_base_t;
 #define rt_memcmp memcmp
 static int _mutex_cmd, _mutex_resp, _mutex_at_line, _service_lock;
 enum { NTN_REG_UNKNOWN = 0 };
-enum { NTN_SERVICE_DISABLED = 0 };
-static struct { int send_ready, reg_status, state, last_error; } _service_status;
+typedef enum { NTN_SERVICE_DISABLED = 0, NTN_SERVICE_PROBING = 2, NTN_SERVICE_READY = 5, NTN_SERVICE_BACKOFF = 6, NTN_SERVICE_WAIT_GNSS = 7 } ntn_service_state_t;
+typedef enum {
+    NTN_LEO_UNCHECKED = 0,
+    NTN_LEO_VERIFYING,
+    NTN_LEO_READY,
+    NTN_LEO_REBOOTING,
+    NTN_LEO_FAILED
+} ntn_leo_state_t;
+typedef enum {
+    NTN_RDY_NONE = 0,
+    NTN_RDY_POWER_ON,
+    NTN_RDY_LEO_MKRB,
+    NTN_RDY_PROFILE_MKRB
+} ntn_rdy_reason_t;
+static struct {
+    int send_ready, reg_status, state, last_error;
+    ntn_leo_state_t leo_state;
+    rt_int32_t leo_error;
+    rt_uint32_t boot_gen;
+} _service_status;
 static rt_uint8_t _service_fail_count;
 static rt_tick_t _service_next_retry;
+static volatile rt_uint32_t _ntn_boot_gen = 1U;
+static volatile ntn_rdy_reason_t _ntn_expect_rdy_reason = NTN_RDY_NONE;
+static volatile rt_tick_t _ntn_expect_rdy_deadline = 0U;
+static volatile rt_uint32_t _service_leo_confirmed_gen = 0U;
+static volatile rt_uint32_t _service_ready_boot_gen = 0U;
+static volatile rt_uint32_t _service_ready_pwr_gen = 0U;
+static volatile rt_uint32_t _service_ready_cfg_key = 0U;
+static volatile rt_bool_t _service_send_ready_flag = RT_FALSE;
+static enum { NTN_PROFILE_DIRTY = 0, NTN_PROFILE_VERIFY = 1 } _ntn_profile_state = NTN_PROFILE_DIRTY;
+static rt_uint32_t _service_active_gen = 0U;
+static rt_uint32_t _service_active_boot_gen = 1U;
+static rt_err_t ntn_exec_cmd_gen2(const char *, char *, rt_size_t, rt_uint32_t, rt_bool_t, rt_uint32_t, rt_bool_t, rt_uint32_t);
 struct semaphore { int count; };
 static struct semaphore _sem_resp, _sem_rx, _sem_awake;
 static struct { unsigned at_cmds_sent, at_cmds_ok, at_cmds_err, rx_bytes, bridge_ntn_to_pc; } _stats;
@@ -204,14 +239,35 @@ void app_flash_op_release(void);
 rt_bool_t app_flash_op_is_busy(void);
 void app_flash_get_last_test(app_flash_rw_test_t *out, rt_bool_t *out_ran);
 rt_err_t app_flash_test_spare_top64(app_flash_rw_test_t *out);
-typedef struct { rt_uint8_t work_mode; rt_uint32_t revision; } param_config_t;
+typedef struct {
+    rt_uint8_t work_mode;
+    rt_uint8_t transfer_mode;
+    rt_uint16_t remote_port;
+    rt_uint16_t local_port;
+    rt_uint8_t rx_mode;
+    rt_uint8_t dns_mode;
+    rt_uint32_t revision;
+    char host[64];
+    char dns_primary[64];
+    char dns_secondary[64];
+} param_config_t;
 static rt_uint8_t stub_work_mode = PARAM_MODE_AT_PASSTHROUGH;
+static rt_uint8_t stub_transfer_mode = PARAM_TRANSFER_RAW;
+static rt_uint16_t stub_remote_port = 9000U;
+static char stub_host[64] = "1.2.3.4";
 static rt_uint8_t stub_boot_mode = PARAM_MODE_AT_PASSTHROUGH;
 static rt_bool_t stub_persisted = RT_TRUE, stub_flash_valid = RT_TRUE;
 static int stub_save_fail;
 static rt_uint32_t stub_param_rev = 1U;
 static int stub_reconnect_calls;
-static void param_get_snapshot(param_config_t *cfg) { cfg->work_mode = stub_work_mode; cfg->revision = stub_param_rev; }
+static void param_get_snapshot(param_config_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->work_mode = stub_work_mode;
+    cfg->transfer_mode = stub_transfer_mode;
+    cfg->remote_port = stub_remote_port;
+    snprintf(cfg->host, sizeof(cfg->host), "%s", stub_host);
+    cfg->revision = stub_param_rev;
+}
 static rt_bool_t param_has_persisted_config(void) { return stub_persisted; }
 static void param_get_boot_work_mode(rt_uint8_t *out_mode, rt_bool_t *out_valid) {
     if (out_mode) *out_mode = stub_boot_mode;
@@ -275,6 +331,10 @@ static int mcu_local_cmd_execute(const rt_uint8_t *s, rt_size_t n, char *r,
 }
 static void mcu_local_cmd_complete_baud(rt_uint32_t baud, rt_bool_t ready, char *out, rt_size_t size)
 { (void)baud; (void)ready; (void)out; (void)size; }
+static rt_bool_t mcu_local_cmd_baud_probe_is_idle(void) { return RT_TRUE; }
+static void mcu_local_cmd_apply_baud_probe(const mcu_cmd_action_t *action, char *response, rt_size_t size)
+{ (void)action; (void)response; (void)size; }
+static rt_bool_t s_maint_allow_exit;
 static void rt_hw_cpu_reset(void) {
     assert(!isr && now == 500);
     if (!rtt_reset) {
@@ -313,6 +373,7 @@ static int rt_sem_take(struct semaphore *s, rt_tick_t timeout) {
     if (reply == 3) feed("\r\n+CME ERROR: 10\r\n");
     if (reply == 4) feed("\r\nREBOOTING\r\n");
     if (reply == 5) feed("\r\nManufacturer:Mlink-tech Corporation\r\nModel:MS150\r\nVersion:V00_R005_CA033\r\nIMEI:862130042600001\r\nAdditional modem information\r\nOK\r\n");
+    if (reply == 6) { now += 20; feed("\r\nRDY\r\n"); }
     if (s->count) { s->count--; return 0; }
     now += timeout; return -RT_ETIMEOUT;
 }
@@ -419,11 +480,11 @@ int main(void) {
     assert(ntn_exec_cmd("ATI", response, sizeof(response), 3000) == RT_EOK);
     if (_modem_sleeping || sent_commands != 1 || pins[NTN_WAKEUP_PIN] != PIN_LOW) { fprintf(stderr, "FAIL: automatic client did not wake modem before TX\n"); return 42; }
     reset_state(); feed("\r\nENTER DEEPSLEEP\r\n"); wake_response = 1; reply = 1; _debug_locked = 1; _debug_lock_deadline = 60000;
-    assert(ntn_exec_cmd_internal("ATI", response, sizeof(response), 3000, RT_TRUE, RT_FALSE, 0U) == RT_EOK);
+    assert(ntn_exec_cmd_internal("ATI", response, sizeof(response), 3000, RT_TRUE, RT_FALSE, 0U, RT_FALSE, 0U) == RT_EOK);
     if (_modem_sleeping || sent_commands != 1 || strcmp(uart_tx, "ATI\r")) { fprintf(stderr, "FAIL: debug client did not wake modem before TX\n"); return 42; }
     /* Unknown-result protection still forbids a new wake/probe/command. */
     reset_state(); _cmd_recovery_required = 1; _modem_sleeping = 1; _debug_locked = 1; _debug_lock_deadline = 60000;
-    assert(ntn_exec_cmd_internal("ATI", response, sizeof(response), 3000, RT_TRUE, RT_FALSE, 0U) == -RT_ETIMEOUT);
+    assert(ntn_exec_cmd_internal("ATI", response, sizeof(response), 3000, RT_TRUE, RT_FALSE, 0U, RT_FALSE, 0U) == -RT_ETIMEOUT);
     assert(sent_commands == 0 && write_count == 0);
 
     /* Streaming debug callers must preserve a long response's terminal OK. */
@@ -463,7 +524,8 @@ int main(void) {
     assert(!_cmd_final_received && !_cmd_recovery_required && _ntn_boot_count == 1U);
     reset_state(); _cmd_waiting = 1;
     feed("RDY\r\n");
-    assert(!_cmd_final_received && _ntn_boot_count == 2U);
+    /* Unexpected RDY during ordinary AT wait now aborts immediately with -RT_EIO (N01/V1.2). */
+    assert(_cmd_final_received && _cmd_status == -RT_EIO && !_cmd_waiting && _ntn_boot_count == 2U);
     reset_state(); reply = 4;
     assert(ntn_exec_cmd("AT+MKRB", response, sizeof(response), 3000) == RT_EOK);
 
@@ -711,6 +773,114 @@ int main(void) {
         assert(gnss_parse_cfgsys_probe_resp("$CFGSYS*1B\r\n$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
         assert(gnss_parse_cfgsys_probe_resp("$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
         assert(gnss_parse_cfgsys_probe_resp("$CFGSYS,\r\n$OK\r\n", gnss_reply, sizeof(gnss_reply)) == RT_FALSE);
+    }
+
+    /* 8. Step 2: Mode 1 LEO (AT+MKNVRW=426,1), bounded RDY tokens, and unexpected RDY aborts */
+    {
+        char leo_resp[256];
+        rt_uint32_t g0;
+        _upgrade_uart = 0; upgrade_busy = 0; recovery_pending = 0;
+        _debug_locked = 0; _pc_command_active = 0; _modem_sleeping = 0;
+        _ntn_power_state = RT_TRUE;
+        _cmd_recovery_required = 0; _cmd_waiting = 0; _cmd_expect_reboot = 0;
+        _service_leo_confirmed_gen = 0U; _service_ready_boot_gen = 0U; _service_send_ready_flag = RT_FALSE;
+        _ntn_expect_rdy_reason = NTN_RDY_NONE; _ntn_expect_rdy_deadline = 0U;
+        now = 20000U;
+        ntn_arm_expected_rdy(NTN_RDY_POWER_ON, 10000U);
+        ntn_snapshot_gens(&_service_active_boot_gen, &_service_active_gen);
+        g0 = _service_active_boot_gen;
+        uart_tx_len = 0U; reply = 1;
+        assert(service_ensure_leo_mode1(leo_resp, sizeof(leo_resp)) == RT_EOK);
+        assert(_service_leo_confirmed_gen == g0 && _service_status.leo_state == NTN_LEO_READY);
+        assert(strstr(uart_tx, "AT+MKNVRW=426,1\r") != NULL);
+        assert(_ntn_expect_rdy_reason == NTN_RDY_NONE); /* cold-boot RDY token cleared once AT probed */
+
+        /* Second call on same boot generation is a RAM no-op (zero AT commands). */
+        uart_tx_len = 0U;
+        assert(service_ensure_leo_mode1(leo_resp, sizeof(leo_resp)) == RT_EOK);
+        assert(uart_tx_len == 0U);
+
+        /* Calling ntn_clear_expected_rdy revokes armed token immediately. */
+        ntn_arm_expected_rdy(NTN_RDY_POWER_ON, 10000U);
+        assert(_ntn_expect_rdy_reason == NTN_RDY_POWER_ON);
+        ntn_clear_expected_rdy();
+        assert(_ntn_expect_rdy_reason == NTN_RDY_NONE && _ntn_expect_rdy_deadline == 0U);
+
+        /* Publish ready state, then verify expired cold-boot RDY window still counts as unexpected RDY. */
+        service_set_state(NTN_SERVICE_READY, RT_EOK);
+        stub_work_mode = PARAM_MODE_RAW_UPLINK;
+        stub_transfer_mode = PARAM_TRANSFER_RAW;
+        stub_remote_port = 9000U;
+        snprintf(stub_host, sizeof(stub_host), "1.2.3.4");
+        {
+            param_config_t tmp_cfg;
+            param_get_snapshot(&tmp_cfg);
+            _service_ready_cfg_key = service_config_key(&tmp_cfg);
+        }
+        _service_ready_pwr_gen = _ntn_power_gen;
+        _service_ready_boot_gen = g0;
+        _service_send_ready_flag = RT_TRUE;
+        assert(ntn_service_is_send_ready() == RT_TRUE);
+
+        /* P0-07 READY guards: changing work_mode or config key invalidates ntn_service_is_send_ready() immediately. */
+        stub_work_mode = PARAM_MODE_AT_PASSTHROUGH;
+        assert(ntn_service_is_send_ready() == RT_FALSE);
+        stub_work_mode = PARAM_MODE_RAW_UPLINK;
+        stub_remote_port = 9001U;
+        assert(ntn_service_is_send_ready() == RT_FALSE);
+        stub_remote_port = 9000U;
+        assert(ntn_service_is_send_ready() == RT_TRUE);
+
+        /* Repeated ntn_power_set_checked(RT_TRUE) while already ON is idempotent (no spurious power_gen churn). */
+        {
+            rt_uint32_t pwr_before = _ntn_power_gen;
+            assert(ntn_power_set_checked(RT_TRUE) == RT_EOK && _ntn_power_gen == pwr_before && ntn_service_is_send_ready() == RT_TRUE);
+        }
+
+        /* MKRB + missed RDY (boot_gen unchanged, AT answers OK): invalidates old LEO confirm and re-issues MKNVRW=426,1! */
+        _service_leo_confirmed_gen = g0;
+        reply = 1;
+        assert(service_reboot_profile(leo_resp, sizeof(leo_resp)) == RT_EOK);
+        assert(_ntn_boot_gen == g0 && _service_leo_confirmed_gen == 0U && _service_ready_boot_gen == 0U);
+        assert(_service_status.leo_state == NTN_LEO_UNCHECKED);
+        sent_commands = 0;
+        assert(service_ensure_leo_mode1(leo_resp, sizeof(leo_resp)) == RT_EOK);
+        assert(sent_commands >= 1 && _service_leo_confirmed_gen == _ntn_boot_gen);
+        service_set_state(NTN_SERVICE_READY, RT_EOK);
+        {
+            param_config_t tmp_cfg;
+            param_get_snapshot(&tmp_cfg);
+            _service_ready_cfg_key = service_config_key(&tmp_cfg);
+        }
+        _service_ready_boot_gen = g0;
+        _service_ready_pwr_gen = _ntn_power_gen;
+        _service_send_ready_flag = RT_TRUE;
+        assert(ntn_service_is_send_ready() == RT_TRUE);
+
+        ntn_arm_expected_rdy(NTN_RDY_POWER_ON, 1000U);
+        now += 1500U; /* Window expired! */
+        feed("\r\nRDY\r\n");
+        assert(_ntn_boot_gen == g0 + 1U);
+        assert(_service_leo_confirmed_gen == 0U);
+        assert(_service_ready_boot_gen == 0U && !_service_send_ready_flag);
+        assert(ntn_service_is_send_ready() == RT_FALSE);
+        assert(_service_status.state == NTN_SERVICE_BACKOFF && _service_status.leo_state == NTN_LEO_UNCHECKED);
+
+        /* Expected MKRB RDY is consumed once; immediate follow-up RDY is unexpected. */
+        ntn_arm_expected_rdy(NTN_RDY_LEO_MKRB, 5000U);
+        _service_leo_confirmed_gen = _ntn_boot_gen;
+        feed("\r\nRDY\r\n");
+        assert(_ntn_expect_rdy_reason == NTN_RDY_NONE);
+        assert(_ntn_boot_gen == g0 + 2U);
+        assert(_service_leo_confirmed_gen != _ntn_boot_gen); /* New boot requires fresh MKNVRW */
+
+        /* Unexpected RDY arriving mid-flight during AT+MKNVRW=426,1 aborts wait immediately with -RT_EIO. */
+        ntn_snapshot_gens(&_service_active_boot_gen, &_service_active_gen);
+        reply = 6;
+        assert(ntn_exec_cmd_gen2("AT+MKNVRW=426,1", leo_resp, sizeof(leo_resp), 5000U,
+                                 RT_TRUE, _service_active_gen, RT_TRUE, _service_active_boot_gen) == -RT_EIO);
+        assert(_ntn_boot_gen == g0 + 3U && _service_leo_confirmed_gen == 0U);
+        reply = 1;
     }
 
     puts("NTN control regressions passed");

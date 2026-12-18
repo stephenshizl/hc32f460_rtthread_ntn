@@ -28,6 +28,7 @@ static rt_bool_t s_router_initialized;
 static pc_maint_ctx_t s_pc_maint;
 static struct rt_mutex s_maint_lock;
 static rt_thread_t s_maint_thread;
+static rt_bool_t s_maint_allow_exit;
 
 static rt_uint32_t maint_now_ms(void)
 {
@@ -36,15 +37,24 @@ static rt_uint32_t maint_now_ms(void)
 
 static rt_bool_t maint_enabled(void)
 {
-    param_config_t cfg;
-    param_get_snapshot(&cfg);
-    return cfg.work_mode == PARAM_MODE_RAW_UPLINK && cfg.pc_cfg_enabled;
+    const param_config_t *cfg = param_get_active();
+    return cfg->work_mode == PARAM_MODE_RAW_UPLINK && cfg->pc_cfg_enabled;
 }
 
 static void maint_raw(void *user, const uint8_t *data, size_t len)
 {
     RT_UNUSED(user);
+    if (!mcu_local_cmd_baud_probe_is_idle())
+    {
+        return;
+    }
     (void)raw_uplink_input(data, (rt_size_t)len);
+}
+
+static int maint_can_exit(void *user)
+{
+    RT_UNUSED(user);
+    return (s_maint_allow_exit && mcu_local_cmd_baud_probe_is_idle()) ? 1 : 0;
 }
 
 static void maint_local_command(void *user, const uint8_t *data, size_t len)
@@ -52,10 +62,19 @@ static void maint_local_command(void *user, const uint8_t *data, size_t len)
     char response[2048];
     mcu_cmd_action_t action;
     RT_UNUSED(user);
+    s_maint_allow_exit = RT_FALSE;
     if (!mcu_local_cmd_execute(data, (rt_size_t)len, response,
                                sizeof(response), &action))
     {
         pc_rs232_send_str("\r\n+MCUERROR:18\r\nERROR\r\n");
+        return;
+    }
+    if (action.type == MCU_CMD_ACTION_EXIT_PC_CONFIG)
+        s_maint_allow_exit = RT_TRUE;
+    if (action.type == MCU_CMD_ACTION_BAUD_PROBE_ENTER ||
+        action.type == MCU_CMD_ACTION_BAUD_PROBE_RESTORE)
+    {
+        mcu_local_cmd_apply_baud_probe(&action, response, sizeof(response));
         return;
     }
     if (action.type == MCU_CMD_ACTION_NTN_UPGRADE)
@@ -78,8 +97,10 @@ static void maint_watch_thread(void *parameter)
     RT_UNUSED(parameter);
     for (;;)
     {
-        rt_thread_mdelay(50U);
-        if (rt_mutex_take(&s_maint_lock, RT_WAITING_FOREVER) == RT_EOK)
+        rt_thread_mdelay(20U);
+        /* Run baud-probe deadline reversion outside s_maint_lock (V1.2 N03). */
+        mcu_local_cmd_baud_probe_poll();
+        if (rt_mutex_take(&s_maint_lock, 0) == RT_EOK)
         {
             pc_maint_poll(&s_pc_maint, maint_now_ms(), maint_enabled(),
                           &s_maint_callbacks);
@@ -118,6 +139,7 @@ int app_telemetry_init(void)
         return RT_EOK;
     }
     pc_maint_init(&s_pc_maint);
+    pc_maint_set_exit_guard(&s_pc_maint, maint_can_exit, RT_NULL);
     rt_mutex_init(&s_maint_lock, "mpc_esc", RT_IPC_FLAG_PRIO);
     s_maint_thread = rt_thread_create("pcmaint", maint_watch_thread, RT_NULL,
                                       2048U, 18U, 10U);
@@ -135,6 +157,19 @@ rt_bool_t app_telemetry_pc_config_active(void)
 {
     return (s_router_initialized && pc_maint_active(&s_pc_maint)) ?
            RT_TRUE : RT_FALSE;
+}
+
+void app_telemetry_discard_maint_partial(void)
+{
+    if (!s_router_initialized)
+    {
+        return;
+    }
+    if (rt_mutex_take(&s_maint_lock, rt_tick_from_millisecond(50U)) == RT_EOK)
+    {
+        pc_maint_discard_partial(&s_pc_maint, maint_now_ms());
+        rt_mutex_release(&s_maint_lock);
+    }
 }
 
 void app_telemetry_set_mode(rt_uint8_t mode)

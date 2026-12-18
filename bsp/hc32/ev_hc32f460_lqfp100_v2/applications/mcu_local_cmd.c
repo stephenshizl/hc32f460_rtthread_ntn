@@ -142,6 +142,22 @@ static rt_bool_t handle_round_token(const char *cmd, char *out, rt_size_t out_si
     return RT_TRUE;
 }
 
+static void ensure_boot_id_initialized(void)
+{
+    if (s_boot_id == 0U)
+    {
+        stc_efm_unique_id_t uid;
+        rt_uint32_t h = (rt_uint32_t)rt_tick_get() ^ 0xA55A1357U;
+        rt_memset(&uid, 0, sizeof(uid));
+        EFM_GetUID(&uid);
+        h ^= (rt_uint32_t)uid.u32UniqueID0 * 2654435761U;
+        h ^= ((rt_uint32_t)uid.u32UniqueID1 << 7) ^ ((rt_uint32_t)uid.u32UniqueID1 >> 25);
+        h ^= (rt_uint32_t)uid.u32UniqueID2 * 2246822519U;
+        if (h == 0U) h = 1U;
+        s_boot_id = h;
+    }
+}
+
 static rt_bool_t handle_identity(const char *cmd, char *out, rt_size_t out_size)
 {
     param_config_t cfg;
@@ -150,10 +166,7 @@ static rt_bool_t handle_identity(const char *cmd, char *out, rt_size_t out_size)
     {
         return RT_FALSE;
     }
-    if (s_boot_id == 0U)
-    {
-        s_boot_id = rt_tick_get() + 1U;
-    }
+    ensure_boot_id_initialized();
     read_mcu_uid_hex(uid_hex);
     param_get_snapshot(&cfg);
     rt_snprintf(out, out_size,
@@ -173,7 +186,7 @@ static rt_bool_t handle_capability(const char *cmd, char *out, rt_size_t out_siz
     rt_snprintf(out, out_size,
                 "\r\n+MCUCAP:{\"udp\":true,\"domain\":true,\"rx_query\":true,"
                 "\"rx_push\":true,\"rx_push_verified\":false,"
-                "\"downlink_to_rs232\":false,\"factory_v2\":true,"
+                "\"downlink_to_rs232\":false,\"factory_v2\":true,\"baud_probe\":1,\"link_chk\":1,"
 #ifdef NTN_OTA_APP
                 "\"upgrade\":true,\"ota_storage_ready\":%s,\"ota_layout\":%u,\"boot_abi\":%u,\"recovery_baud\":19200,"
                 "\"ota_max\":%u,\"raw_max\":256}\r\nOK\r\n",
@@ -191,6 +204,153 @@ static const char *persisted_text(rt_bool_t persisted)
 }
 
 static rt_bool_t s_baud_change_pending;
+
+typedef enum
+{
+    PROBE_IDLE = 0,
+    PROBE_RESERVED,
+    PROBE_SWITCHING,
+    PROBE_ACTIVE,
+    PROBE_REVERTING,
+    PROBE_REVERT_FAILED
+} mcu_probe_state_t;
+
+static mcu_probe_state_t s_probe_state = PROBE_IDLE;
+static char s_probe_sid[12];
+static rt_uint32_t s_probe_txn_seq = 1U;
+static rt_uint32_t s_probe_orig_eff;
+static rt_uint32_t s_probe_orig_saved;
+static rt_uint32_t s_probe_target;
+static rt_uint32_t s_probe_idle_ms;
+static rt_tick_t s_probe_idle_deadline;
+static rt_tick_t s_probe_total_deadline;
+static rt_uint32_t s_probe_expected_seq;
+static rt_uint32_t s_probe_frames_ok;
+static rt_uint32_t s_probe_reverts;
+static char s_probe_err[32] = "NONE";
+static volatile rt_bool_t s_probe_hw_busy = RT_FALSE;
+static volatile rt_bool_t s_probe_hw_cancel = RT_FALSE;
+static rt_uint32_t s_probe_revert_pending_seq = 0U;
+static rt_tick_t s_probe_revert_pending_tick = 0U;
+static rt_tick_t s_probe_revert_fail_tick = 0U;
+static rt_uint8_t s_probe_revert_retry_cnt = 0U;
+static rt_bool_t s_probe_reopen_required = RT_FALSE;
+
+typedef struct
+{
+    mcu_probe_state_t expected_state;
+    rt_uint32_t txn_seq;
+    char sid[12];
+} probe_guard_ctx_t;
+
+static rt_bool_t probe_state_is_open_guard(const mcu_probe_state_t st)
+{
+    return (st == PROBE_RESERVED || st == PROBE_SWITCHING || st == PROBE_ACTIVE)
+           ? RT_TRUE : RT_FALSE;
+}
+
+static const char *probe_state_name(mcu_probe_state_t state)
+{
+    switch (state)
+    {
+    case PROBE_RESERVED: return "RESERVED";
+    case PROBE_SWITCHING: return "SWITCHING";
+    case PROBE_ACTIVE: return "ACTIVE";
+    case PROBE_REVERTING: return "REVERTING";
+    case PROBE_REVERT_FAILED: return "REVERT_FAILED";
+    default: return "IDLE";
+    }
+}
+
+static int probe_hex_nibble(char ch)
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    return -1;
+}
+
+static rt_bool_t probe_parse_hex_u32(const char *s, rt_size_t exact_len, rt_uint32_t *out)
+{
+    rt_uint32_t v = 0U;
+    rt_size_t i;
+    if (s == RT_NULL || rt_strlen(s) != exact_len) return RT_FALSE;
+    for (i = 0U; i < exact_len; i++)
+    {
+        int nib = probe_hex_nibble(s[i]);
+        if (nib < 0) return RT_FALSE;
+        v = (v << 4) | (rt_uint32_t)nib;
+    }
+    *out = v;
+    return RT_TRUE;
+}
+
+static rt_bool_t probe_normalize_sid(const char *s, char out[12])
+{
+    static const char hex[] = "0123456789ABCDEF";
+    rt_size_t i;
+    if (s == RT_NULL || rt_strlen(s) != 8U) return RT_FALSE;
+    for (i = 0U; i < 8U; i++)
+    {
+        int nib = probe_hex_nibble(s[i]);
+        if (nib < 0) return RT_FALSE;
+        out[i] = hex[nib];
+    }
+    out[8] = '\0';
+    return RT_TRUE;
+}
+
+static rt_uint32_t probe_crc32_ieee(const rt_uint8_t *data, rt_size_t len)
+{
+    rt_uint32_t crc = 0xFFFFFFFFUL;
+    rt_size_t i;
+    for (i = 0U; i < len; i++)
+    {
+        int bit;
+        crc ^= (rt_uint32_t)data[i];
+        for (bit = 0; bit < 8; bit++)
+        {
+            crc = (crc & 1UL) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFUL;
+}
+
+static void probe_discard_parsers(void)
+{
+    app_telemetry_discard_maint_partial();
+    ntn_at_line_discard_partial();
+}
+
+static rt_bool_t probe_expired_locked(rt_tick_t now)
+{
+    return ((rt_int32_t)(now - s_probe_idle_deadline) >= 0 ||
+            (rt_int32_t)(now - s_probe_total_deadline) >= 0) ? RT_TRUE : RT_FALSE;
+}
+
+static rt_tick_t probe_cap_idle_deadline(rt_tick_t now, rt_uint32_t idle_ms,
+                                         rt_tick_t total_deadline)
+{
+    rt_tick_t dl = now + rt_tick_from_millisecond(idle_ms);
+    if ((rt_int32_t)(dl - total_deadline) > 0) dl = total_deadline;
+    return dl;
+}
+
+rt_bool_t mcu_local_cmd_baud_probe_is_idle(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    rt_bool_t idle = (s_probe_state == PROBE_IDLE) ? RT_TRUE : RT_FALSE;
+    rt_hw_interrupt_enable(level);
+    return idle;
+}
+
+rt_bool_t mcu_local_cmd_baud_probe_is_active(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    rt_bool_t active = (s_probe_state == PROBE_ACTIVE) ? RT_TRUE : RT_FALSE;
+    rt_hw_interrupt_enable(level);
+    return active;
+}
 
 static rt_bool_t handle_mode(const char *cmd, char *out, rt_size_t out_size)
 {
@@ -472,7 +632,7 @@ static rt_bool_t handle_baud(const char *cmd, char *out, rt_size_t out_size,
         return RT_TRUE;
     }
     level = rt_hw_interrupt_disable();
-    if (s_baud_change_pending)
+    if (s_baud_change_pending || s_probe_state != PROBE_IDLE)
     {
         rt_hw_interrupt_enable(level);
         cmd_error(out, out_size, 6);
@@ -1006,6 +1166,7 @@ static rt_bool_t handle_status(const char *cmd, char *out, rt_size_t out_size)
     rt_snprintf(out, out_size,
                 "\r\n+MCUSTAT:{\"mode\":%u,\"ntn_state\":%u,\"registered\":%u,"
                 "\"socket_open\":%s,\"host\":\"%s\",\"rx_mode\":%u,"
+                "\"leo_state\":%u,\"leo_error\":%d,\"boot_gen\":%u,"
                 "\"rx_push_verified\":false,\"delivery_policy\":\"MODEM_ACCEPTED\","
                 "\"last_error\":%d,\"ram_blocks\":%u,"
                 "\"ram_bytes\":%u,\"building_bytes\":%u,\"input_bytes\":%u,"
@@ -1019,6 +1180,7 @@ static rt_bool_t handle_status(const char *cmd, char *out, rt_size_t out_size)
                 "\"time_valid\":%s,\"sleep_state\":\"IDLE_ONLY\"}\r\nOK\r\n",
                 cfg.work_mode, ntn.state, ntn.reg_status,
                 ntn.send_ready ? "true" : "false", cfg.host, cfg.rx_mode,
+                (unsigned int)ntn.leo_state, (int)ntn.leo_error, (unsigned int)ntn.boot_gen,
                 ntn.last_error,
                 raw.queued_blocks, raw.queued_bytes, raw.building_bytes,
                 raw.input_bytes, raw.modem_accepted_bytes, raw.rejected_bytes,
@@ -1057,6 +1219,10 @@ static rt_bool_t handle_control_session(const char *cmd, char *out,
         if (!parse_u32(value, &enabled) || enabled > 1U)
         {
             cmd_error(out, out_size, 1);
+        }
+        else if (!mcu_local_cmd_baud_probe_is_idle())
+        {
+            cmd_error(out, out_size, 6);
         }
         else if (param_get_work_mode() != PARAM_MODE_RAW_UPLINK)
         {
@@ -1141,7 +1307,7 @@ static rt_bool_t handle_ntn_lock(const char *cmd, char *out, rt_size_t out_size)
 
 static rt_uint32_t confirm_new_nonce(rt_uint8_t action)
 {
-    if (s_boot_id == 0U) s_boot_id = rt_tick_get() + 1U;
+    ensure_boot_id_initialized();
     s_confirm_nonce = (s_confirm_nonce + 0x1021U) ^ rt_tick_get() ^ s_boot_id;
     if (s_confirm_nonce == 0U) s_confirm_nonce = 1U;
     s_confirm_action = action;
@@ -1486,7 +1652,8 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
     if (rt_strcmp(cmd, "AT+MCUOTA=BOOT") == 0)
     {
         if (app_flash_op_is_busy() || ntn_upgrade_running() ||
-            ntn_upgrade_recovery_pending() || ntn_upgrade_pc_active())
+            ntn_upgrade_recovery_pending() || ntn_upgrade_pc_active() ||
+            !mcu_local_cmd_baud_probe_is_idle())
         {
             cmd_error(out, out_size, 6);
             return RT_TRUE;
@@ -1507,7 +1674,8 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
     }
 #endif
     if (rt_strcmp(cmd, "AT+MCUREBOOT") != 0) return RT_FALSE;
-    if (app_flash_op_is_busy() || ntn_upgrade_running())
+    if (app_flash_op_is_busy() || ntn_upgrade_running() ||
+        !mcu_local_cmd_baud_probe_is_idle())
     {
         cmd_error(out, out_size, 6);
         return RT_TRUE;
@@ -1533,6 +1701,906 @@ void mcu_local_cmd_apply_reboot(const mcu_cmd_action_t *action)
     }
 }
 
+static rt_bool_t probe_parse_token_u32(const char *start, const char *end,
+                                       rt_uint32_t *out)
+{
+    char buf[16];
+    rt_size_t len = (rt_size_t)(end - start);
+    if (len == 0U || len >= sizeof(buf)) return RT_FALSE;
+    rt_memcpy(buf, start, len);
+    buf[len] = '\0';
+    return parse_u32(buf, out);
+}
+
+static rt_bool_t probe_parse_token_sid(const char *start, const char *end, char out[12])
+{
+    char buf[12];
+    rt_size_t len = (rt_size_t)(end - start);
+    if (len != 8U) return RT_FALSE;
+    rt_memcpy(buf, start, 8U);
+    buf[8] = '\0';
+    return probe_normalize_sid(buf, out);
+}
+
+static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_size,
+                                   mcu_cmd_action_t *action,
+                                   mcu_cmd_channel_t channel)
+{
+    const char *value;
+    char sid[12];
+    rt_base_t level;
+
+    if (cmd_is_query(cmd, "AT+MCUBAUDPROBE"))
+    {
+        mcu_probe_state_t st;
+        rt_uint32_t orig_eff;
+        rt_uint32_t orig_saved;
+        rt_uint32_t cur_baud;
+        rt_uint32_t target;
+        rt_uint32_t exp_seq;
+        rt_uint32_t ok_frames;
+        rt_uint32_t reverts;
+        char err_copy[32];
+
+        level = rt_hw_interrupt_disable();
+        st = s_probe_state;
+        rt_strncpy(sid, s_probe_sid[0] ? s_probe_sid : "00000000", sizeof(sid) - 1U);
+        sid[sizeof(sid) - 1U] = '\0';
+        orig_eff = s_probe_orig_eff ? s_probe_orig_eff : pc_rs232_get_baudrate();
+        orig_saved = s_probe_orig_saved ? s_probe_orig_saved : param_get_rs232_baud();
+        target = s_probe_target;
+        exp_seq = s_probe_expected_seq;
+        ok_frames = s_probe_frames_ok;
+        reverts = s_probe_reverts;
+        rt_strncpy(err_copy, s_probe_err, sizeof(err_copy) - 1U);
+        err_copy[sizeof(err_copy) - 1U] = '\0';
+        rt_hw_interrupt_enable(level);
+        cur_baud = pc_rs232_get_baudrate();
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"%s\",\"sid\":\"%s\","
+                    "\"orig_eff\":%u,\"orig_saved\":%u,\"cur\":%u,\"target\":%u,"
+                    "\"expected_seq\":%u,\"ok_frames\":%u,\"reverts\":%u,"
+                    "\"err\":\"%s\"}\r\nOK\r\n",
+                    probe_state_name(st), sid, orig_eff, orig_saved, cur_baud,
+                    target, exp_seq, ok_frames, reverts, err_copy);
+        return RT_TRUE;
+    }
+
+    value = cmd_set_value(cmd, "AT+MCUBAUDPROBE");
+    if (value == RT_NULL) return RT_FALSE;
+    if (channel != MCU_CMD_CHANNEL_RS232)
+    {
+        /* Allow BLE emergency ABORT only when RS232 failed to reopen so host can still rescue. */
+        if (channel == MCU_CMD_CHANNEL_BLE &&
+            rt_strncmp(value, "ABORT", 5U) == 0 &&
+            (value[5] == '\0' || value[5] == ','))
+        {
+            rt_bool_t allow_ble_rescue;
+            level = rt_hw_interrupt_disable();
+            allow_ble_rescue = (s_probe_state == PROBE_REVERT_FAILED) ? RT_TRUE : RT_FALSE;
+            rt_hw_interrupt_enable(level);
+            if (!allow_ble_rescue)
+            {
+                cmd_error(out, out_size, 5);
+                return RT_TRUE;
+            }
+        }
+        else
+        {
+            cmd_error(out, out_size, 5);
+            return RT_TRUE;
+        }
+    }
+
+    if (rt_strncmp(value, "ABORT", 5U) == 0 &&
+        (value[5] == '\0' || value[5] == ','))
+    {
+        rt_uint32_t orig_eff;
+        rt_uint32_t reverts;
+        if (value[5] == ',' && !probe_normalize_sid(value + 6, sid))
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        level = rt_hw_interrupt_disable();
+        if (s_probe_state == PROBE_IDLE)
+        {
+            rt_uint32_t cur_baud = pc_rs232_get_baudrate();
+            reverts = s_probe_reverts;
+            s_probe_sid[0] = '\0';
+            s_probe_orig_eff = 0U;
+            rt_hw_interrupt_enable(level);
+            rt_snprintf(out, out_size,
+                        "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"IDLE\","
+                        "\"reason\":\"ALREADY_IDLE\",\"baud\":%u,\"reverts\":%u}\r\nOK\r\n",
+                        cur_baud, reverts);
+            return RT_TRUE;
+        }
+        if (s_probe_state == PROBE_REVERTING)
+        {
+            rt_hw_interrupt_enable(level);
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
+        if (value[5] == ',' && (s_probe_sid[0] == '\0' || rt_strcmp(s_probe_sid, sid) != 0))
+        {
+            rt_hw_interrupt_enable(level);
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
+        orig_eff = s_probe_orig_eff ? s_probe_orig_eff : pc_rs232_get_baudrate();
+        s_probe_txn_seq++;
+        if (s_probe_hw_busy)
+        {
+            s_probe_hw_cancel = RT_TRUE;
+        }
+        if (s_probe_hw_busy || s_probe_reopen_required || pc_rs232_get_baudrate() != orig_eff ||
+            s_probe_state == PROBE_REVERT_FAILED)
+        {
+            if (s_probe_state == PROBE_REVERT_FAILED)
+            {
+                s_probe_reopen_required = RT_TRUE;
+            }
+            s_probe_state = PROBE_REVERTING;
+            s_probe_revert_retry_cnt = 0U;
+            if (channel == MCU_CMD_CHANNEL_RS232)
+            {
+                s_probe_revert_pending_seq = s_probe_txn_seq;
+                s_probe_revert_pending_tick = rt_tick_get();
+            }
+            else
+            {
+                /* BLE response does not run apply_baud_probe; let poll() execute hardware restore. */
+                s_probe_revert_pending_seq = 0U;
+                s_probe_revert_pending_tick = 0U;
+            }
+            action->type = MCU_CMD_ACTION_BAUD_PROBE_RESTORE;
+            action->value = orig_eff;
+            action->txn_seq = s_probe_txn_seq;
+            rt_strncpy(action->sid, s_probe_sid, sizeof(action->sid) - 1U);
+            action->sid[sizeof(action->sid) - 1U] = '\0';
+            rt_hw_interrupt_enable(level);
+            rt_snprintf(out, out_size,
+                        "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"RESTORING\",\"sid\":\"%s\",\"baud\":%u}\r\nOK\r\n",
+                        action->sid, orig_eff);
+            return RT_TRUE;
+        }
+        s_probe_state = PROBE_IDLE;
+        s_probe_sid[0] = '\0';
+        s_probe_orig_eff = 0U;
+        rt_strncpy(s_probe_err, "ABORTED", sizeof(s_probe_err) - 1U);
+        rt_hw_interrupt_enable(level);
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"IDLE\",\"reason\":\"ABORTED\",\"baud\":%u}\r\nOK\r\n",
+                    orig_eff);
+        return RT_TRUE;
+    }
+
+    if (rt_strncmp(value, "RESTORE,", 8U) == 0)
+    {
+        rt_uint32_t orig_eff;
+        rt_uint32_t reverts;
+        if (!probe_normalize_sid(value + 8, sid))
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        level = rt_hw_interrupt_disable();
+        if (s_probe_state == PROBE_IDLE)
+        {
+            reverts = s_probe_reverts;
+            rt_hw_interrupt_enable(level);
+            rt_snprintf(out, out_size,
+                        "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"IDLE\","
+                        "\"reason\":\"ALREADY_IDLE\",\"baud\":%u,\"reverts\":%u}\r\nOK\r\n",
+                        pc_rs232_get_baudrate(), reverts);
+            return RT_TRUE;
+        }
+        if (s_probe_state != PROBE_ACTIVE || rt_strcmp(s_probe_sid, sid) != 0)
+        {
+            rt_hw_interrupt_enable(level);
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
+        orig_eff = s_probe_orig_eff;
+        s_probe_txn_seq++;
+        if (orig_eff == pc_rs232_get_baudrate())
+        {
+            s_probe_state = PROBE_IDLE;
+            s_probe_sid[0] = '\0';
+            s_probe_orig_eff = 0U;
+            rt_strncpy(s_probe_err, "NONE", sizeof(s_probe_err) - 1U);
+            rt_hw_interrupt_enable(level);
+            rt_snprintf(out, out_size,
+                        "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"IDLE\","
+                        "\"sid\":\"%s\",\"baud\":%u,\"reason\":\"RESTORED\"}\r\nOK\r\n",
+                        sid, orig_eff);
+            return RT_TRUE;
+        }
+        s_probe_state = PROBE_REVERTING;
+        s_probe_revert_pending_seq = s_probe_txn_seq;
+        s_probe_revert_pending_tick = rt_tick_get();
+        action->type = MCU_CMD_ACTION_BAUD_PROBE_RESTORE;
+        action->value = orig_eff;
+        action->txn_seq = s_probe_txn_seq;
+        rt_strncpy(action->sid, sid, sizeof(action->sid) - 1U);
+        action->sid[sizeof(action->sid) - 1U] = '\0';
+        rt_hw_interrupt_enable(level);
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"RESTORING\","
+                    "\"sid\":\"%s\",\"baud\":%u}\r\nOK\r\n",
+                    sid, orig_eff);
+        return RT_TRUE;
+    }
+
+    if (rt_strncmp(value, "START,", 6U) == 0 || rt_strncmp(value, "ENTER,", 6U) == 0)
+    {
+        rt_bool_t is_enter = (rt_strncmp(value, "ENTER,", 6U) == 0) ? RT_TRUE : RT_FALSE;
+        const char *p = value + 6;
+        const char *c1 = strchr(p, ',');
+        const char *c2 = (c1 != RT_NULL) ? strchr(c1 + 1, ',') : RT_NULL;
+        const char *c3 = (is_enter && c2 != RT_NULL) ? strchr(c2 + 1, ',') : RT_NULL;
+        rt_uint32_t target_baud = pc_rs232_get_baudrate();
+        rt_uint32_t idle_ms = 0U;
+        rt_uint32_t total_ms = 0U;
+        rt_uint32_t orig_eff;
+        rt_uint32_t orig_saved;
+
+        if (c1 == RT_NULL || c2 == RT_NULL || (is_enter && c3 == RT_NULL) ||
+            !probe_parse_token_sid(p, c1, sid))
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        if (is_enter)
+        {
+            if (!probe_parse_token_u32(c1 + 1, c2, &target_baud) ||
+                !param_baud_is_valid(target_baud) ||
+                !probe_parse_token_u32(c2 + 1, c3, &idle_ms) ||
+                !parse_u32(c3 + 1, &total_ms))
+            {
+                cmd_error(out, out_size, 1);
+                return RT_TRUE;
+            }
+        }
+        else
+        {
+            if (!probe_parse_token_u32(c1 + 1, c2, &idle_ms) ||
+                !parse_u32(c2 + 1, &total_ms))
+            {
+                cmd_error(out, out_size, 1);
+                return RT_TRUE;
+            }
+        }
+        if (idle_ms < 200U || idle_ms > 10000U || total_ms < idle_ms || total_ms > 300000U)
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        if (ntn_upgrade_pc_active() || app_flash_op_is_busy())
+        {
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
+
+        orig_eff = pc_rs232_get_baudrate();
+        orig_saved = param_get_rs232_baud();
+        level = rt_hw_interrupt_disable();
+        if (s_baud_change_pending || s_probe_state != PROBE_IDLE)
+        {
+            rt_hw_interrupt_enable(level);
+            cmd_error(out, out_size, 6);
+            return RT_TRUE;
+        }
+        {
+            rt_tick_t now = rt_tick_get();
+            s_probe_txn_seq++;
+            rt_strncpy(s_probe_sid, sid, sizeof(s_probe_sid) - 1U);
+            s_probe_sid[sizeof(s_probe_sid) - 1U] = '\0';
+            s_probe_orig_eff = orig_eff;
+            s_probe_orig_saved = orig_saved;
+            s_probe_target = is_enter ? target_baud : orig_eff;
+            s_probe_idle_ms = idle_ms;
+            s_probe_total_deadline = now + rt_tick_from_millisecond(total_ms);
+            s_probe_idle_deadline = probe_cap_idle_deadline(now, idle_ms, s_probe_total_deadline);
+            s_probe_expected_seq = 1U;
+            s_probe_frames_ok = 0U;
+            rt_strncpy(s_probe_err, "NONE", sizeof(s_probe_err) - 1U);
+
+            if (!is_enter || target_baud == orig_eff)
+            {
+                s_probe_state = PROBE_ACTIVE;
+                rt_hw_interrupt_enable(level);
+                rt_snprintf(out, out_size,
+                            "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"ACTIVE\",\"sid\":\"%s\","
+                            "\"orig_eff\":%u,\"orig_saved\":%u,\"target\":%u,"
+                            "\"idle_ms\":%u,\"total_ms\":%u}\r\nOK\r\n",
+                            sid, orig_eff, orig_saved, target_baud, idle_ms, total_ms);
+                return RT_TRUE;
+            }
+
+            s_probe_state = PROBE_SWITCHING;
+            action->type = MCU_CMD_ACTION_BAUD_PROBE_ENTER;
+            action->value = target_baud;
+            action->txn_seq = s_probe_txn_seq;
+            rt_strncpy(action->sid, sid, sizeof(action->sid) - 1U);
+            action->sid[sizeof(action->sid) - 1U] = '\0';
+        }
+        rt_hw_interrupt_enable(level);
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"SWITCHING\",\"sid\":\"%s\","
+                    "\"orig_eff\":%u,\"orig_saved\":%u,\"target\":%u,"
+                    "\"idle_ms\":%u,\"total_ms\":%u}\r\nOK\r\n",
+                    sid, orig_eff, orig_saved, target_baud, idle_ms, total_ms);
+        return RT_TRUE;
+    }
+
+    cmd_error(out, out_size, 1);
+    return RT_TRUE;
+}
+
+static rt_bool_t handle_link_chk(const char *cmd, char *out, rt_size_t out_size,
+                                 mcu_cmd_channel_t channel)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    const char *value = cmd_set_value(cmd, "AT+MCULINKCHK");
+    const char *c1;
+    const char *c2;
+    const char *c3;
+    const char *payload_hex;
+    char sid[12];
+    char crc_str[10];
+    rt_uint32_t seq = 0U;
+    rt_uint32_t expected_crc = 0U;
+    rt_uint32_t rx_crc;
+    rt_size_t hex_len;
+    rt_size_t dec_len;
+    rt_size_t i;
+    rt_uint8_t decoded[128];
+    rt_base_t level;
+    rt_tick_t now;
+    rt_bool_t state_ok;
+    rt_uint32_t cur_exp_seq;
+
+    if (value == RT_NULL) return RT_FALSE;
+    if (channel != MCU_CMD_CHANNEL_RS232)
+    {
+        cmd_error(out, out_size, 5);
+        return RT_TRUE;
+    }
+    c1 = strchr(value, ',');
+    c2 = (c1 != RT_NULL) ? strchr(c1 + 1, ',') : RT_NULL;
+    c3 = (c2 != RT_NULL) ? strchr(c2 + 1, ',') : RT_NULL;
+    if (c1 == RT_NULL || c2 == RT_NULL || c3 == RT_NULL ||
+        !probe_parse_token_sid(value, c1, sid) ||
+        !probe_parse_token_u32(c1 + 1, c2, &seq) || seq == 0U ||
+        (rt_size_t)(c3 - (c2 + 1)) != 8U)
+    {
+        cmd_error(out, out_size, 1);
+        return RT_TRUE;
+    }
+    rt_memcpy(crc_str, c2 + 1, 8U);
+    crc_str[8] = '\0';
+    if (!probe_parse_hex_u32(crc_str, 8U, &expected_crc))
+    {
+        cmd_error(out, out_size, 1);
+        return RT_TRUE;
+    }
+    payload_hex = c3 + 1;
+    hex_len = rt_strlen(payload_hex);
+    if (hex_len < 2U || (hex_len % 2U) != 0U || hex_len > sizeof(decoded) * 2U)
+    {
+        cmd_error(out, out_size, 1);
+        return RT_TRUE;
+    }
+    dec_len = hex_len / 2U;
+    for (i = 0U; i < dec_len; i++)
+    {
+        int hi = probe_hex_nibble(payload_hex[i * 2U]);
+        int lo = probe_hex_nibble(payload_hex[i * 2U + 1U]);
+        if (hi < 0 || lo < 0)
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        decoded[i] = (rt_uint8_t)((hi << 4) | lo);
+    }
+
+    now = rt_tick_get();
+    level = rt_hw_interrupt_disable();
+    state_ok = (s_probe_state == PROBE_ACTIVE && rt_strcmp(s_probe_sid, sid) == 0 &&
+                !probe_expired_locked(now)) ? RT_TRUE : RT_FALSE;
+    cur_exp_seq = s_probe_expected_seq;
+    rt_hw_interrupt_enable(level);
+
+    if (!state_ok)
+    {
+        cmd_error(out, out_size, 6);
+        return RT_TRUE;
+    }
+    if (seq != cur_exp_seq)
+    {
+        rt_snprintf(out, out_size,
+                    "\r\n+MCULINKCHK:{\"sid\":\"%s\",\"seq\":%u,\"len\":%u,"
+                    "\"ul_ok\":false,\"reason\":\"SEQ_MISMATCH\",\"expected_seq\":%u}\r\nOK\r\n",
+                    sid, seq, (unsigned int)dec_len, cur_exp_seq);
+        return RT_TRUE;
+    }
+
+    rx_crc = probe_crc32_ieee(decoded, dec_len);
+    if (rx_crc != expected_crc)
+    {
+        rt_snprintf(out, out_size,
+                    "\r\n+MCULINKCHK:{\"sid\":\"%s\",\"seq\":%u,\"len\":%u,"
+                    "\"ul_ok\":false,\"rx_crc\":\"%08X\"}\r\nOK\r\n",
+                    sid, seq, (unsigned int)dec_len, rx_crc);
+        return RT_TRUE;
+    }
+
+    now = rt_tick_get();
+    level = rt_hw_interrupt_disable();
+    state_ok = (s_probe_state == PROBE_ACTIVE && rt_strcmp(s_probe_sid, sid) == 0 &&
+                s_probe_expected_seq == seq && !probe_expired_locked(now)) ? RT_TRUE : RT_FALSE;
+    if (state_ok)
+    {
+        s_probe_expected_seq++;
+        s_probe_frames_ok++;
+        s_probe_idle_deadline = probe_cap_idle_deadline(now, s_probe_idle_ms, s_probe_total_deadline);
+    }
+    rt_hw_interrupt_enable(level);
+
+    if (!state_ok)
+    {
+        cmd_error(out, out_size, 6);
+        return RT_TRUE;
+    }
+
+    {
+        int n = rt_snprintf(out, out_size,
+                            "\r\n+MCULINKCHK:{\"sid\":\"%s\",\"seq\":%u,\"len\":%u,"
+                            "\"ul_ok\":true,\"rx_crc\":\"%08X\",\"inv\":\"",
+                            sid, seq, (unsigned int)dec_len, rx_crc);
+        rt_size_t pos = (n > 0) ? (rt_size_t)n : 0U;
+        if (pos + dec_len * 2U + 16U <= out_size)
+        {
+            for (i = 0U; i < dec_len; i++)
+            {
+                rt_uint8_t inv_b = (rt_uint8_t)(decoded[i] ^ 0xFFU);
+                out[pos++] = hex[inv_b >> 4];
+                out[pos++] = hex[inv_b & 0x0FU];
+            }
+            rt_snprintf(out + pos, out_size - pos, "\"}\r\nOK\r\n");
+        }
+        else
+        {
+            cmd_error(out, out_size, 7);
+        }
+    }
+    return RT_TRUE;
+}
+
+static rt_bool_t probe_pre_switch_guard(void *raw_ctx)
+{
+    const probe_guard_ctx_t *g = (const probe_guard_ctx_t *)raw_ctx;
+    rt_base_t level;
+    rt_bool_t ok;
+    rt_tick_t now = rt_tick_get();
+
+    if (g == RT_NULL) return RT_FALSE;
+    level = rt_hw_interrupt_disable();
+    ok = (!s_probe_hw_cancel &&
+          s_probe_state == g->expected_state &&
+          s_probe_txn_seq == g->txn_seq &&
+          rt_strcmp(s_probe_sid, g->sid) == 0 &&
+          (g->expected_state == PROBE_REVERTING ||
+           !probe_expired_locked(now))) ? RT_TRUE : RT_FALSE;
+    rt_hw_interrupt_enable(level);
+    return ok;
+}
+
+void mcu_local_cmd_apply_baud_probe(const mcu_cmd_action_t *action,
+                                    char *response, rt_size_t response_size)
+{
+    rt_base_t level;
+    mcu_probe_state_t expected_state;
+    rt_uint32_t orig_eff;
+    rt_uint32_t idle_ms;
+    rt_bool_t valid_claim;
+    rt_bool_t cancelled;
+    rt_bool_t written = RT_FALSE;
+    rt_bool_t reconfigured = RT_FALSE;
+    rt_bool_t reconfig_attempted = RT_FALSE;
+    rt_bool_t reverted = RT_FALSE;
+    rt_err_t rc;
+    rt_uint32_t wire_ms;
+    rt_size_t resp_len;
+    probe_guard_ctx_t gctx;
+
+    RT_UNUSED(response_size);
+    if (action == RT_NULL ||
+        (action->type != MCU_CMD_ACTION_BAUD_PROBE_ENTER &&
+         action->type != MCU_CMD_ACTION_BAUD_PROBE_RESTORE))
+    {
+        return;
+    }
+
+    expected_state = (action->type == MCU_CMD_ACTION_BAUD_PROBE_ENTER) ?
+                     PROBE_SWITCHING : PROBE_REVERTING;
+    level = rt_hw_interrupt_disable();
+    valid_claim = (!s_probe_hw_busy &&
+                   s_probe_state == expected_state &&
+                   s_probe_txn_seq == action->txn_seq &&
+                   rt_strcmp(s_probe_sid, action->sid) == 0 &&
+                   (action->type == MCU_CMD_ACTION_BAUD_PROBE_RESTORE ||
+                    !probe_expired_locked(rt_tick_get()))) ? RT_TRUE : RT_FALSE;
+    if (!valid_claim)
+    {
+        rt_hw_interrupt_enable(level);
+        return;
+    }
+    s_probe_hw_busy = RT_TRUE;
+    s_probe_hw_cancel = RT_FALSE;
+    if (action->type == MCU_CMD_ACTION_BAUD_PROBE_RESTORE &&
+        s_probe_revert_pending_seq == action->txn_seq)
+    {
+        s_probe_revert_pending_seq = 0U;
+    }
+    orig_eff = s_probe_orig_eff;
+    idle_ms = s_probe_idle_ms;
+    rt_hw_interrupt_enable(level);
+
+    gctx.expected_state = expected_state;
+    gctx.txn_seq = action->txn_seq;
+    rt_strncpy(gctx.sid, action->sid, sizeof(gctx.sid) - 1U);
+    gctx.sid[sizeof(gctx.sid) - 1U] = '\0';
+
+    resp_len = (response != RT_NULL) ? rt_strlen(response) : 0U;
+    wire_ms = (resp_len * 10000U) / (pc_rs232_get_baudrate() ? pc_rs232_get_baudrate() : 9600U) + 150U;
+    if (wire_ms < 200U) wire_ms = 200U;
+
+    rc = pc_rs232_send_and_reconfig_guarded(response, resp_len, action->value, orig_eff, wire_ms,
+                                            probe_pre_switch_guard, &gctx,
+                                            &written, &reconfigured, &reconfig_attempted, &reverted);
+    probe_discard_parsers();
+
+    level = rt_hw_interrupt_disable();
+    cancelled = (s_probe_hw_cancel ||
+                 s_probe_state != expected_state ||
+                 s_probe_txn_seq != action->txn_seq ||
+                 rt_strcmp(s_probe_sid, action->sid) != 0) ? RT_TRUE : RT_FALSE;
+    if (cancelled)
+    {
+        if (!reconfig_attempted)
+        {
+            if (s_probe_state == PROBE_REVERTING && rt_strcmp(s_probe_sid, action->sid) == 0)
+            {
+                s_probe_state = PROBE_IDLE;
+                s_probe_sid[0] = '\0';
+                s_probe_orig_eff = 0U;
+            }
+            s_probe_hw_busy = RT_FALSE;
+            s_probe_hw_cancel = RT_FALSE;
+            rt_hw_interrupt_enable(level);
+            return;
+        }
+        /* Hardware was touched before/during cancel: owner MUST restore orig_eff first. */
+        rt_hw_interrupt_enable(level);
+        if (!reverted && param_baud_is_valid(orig_eff))
+        {
+            reverted = (pc_rs232_set_baudrate(orig_eff) == RT_EOK) ? RT_TRUE : RT_FALSE;
+            pc_rs232_flush_rx();
+            probe_discard_parsers();
+        }
+        level = rt_hw_interrupt_disable();
+        if (s_probe_state == PROBE_REVERTING && rt_strcmp(s_probe_sid, action->sid) == 0)
+        {
+            if (reverted)
+            {
+                s_probe_state = PROBE_IDLE;
+                s_probe_sid[0] = '\0';
+                s_probe_orig_eff = 0U;
+            }
+            else
+            {
+                s_probe_state = PROBE_REVERT_FAILED;
+                s_probe_reopen_required = RT_TRUE;
+                s_probe_revert_fail_tick = rt_tick_get();
+                s_probe_revert_retry_cnt = 0U;
+                rt_strncpy(s_probe_err, "REVERT_FAIL", sizeof(s_probe_err) - 1U);
+            }
+        }
+        s_probe_hw_busy = RT_FALSE;
+        s_probe_hw_cancel = RT_FALSE;
+        rt_hw_interrupt_enable(level);
+        return;
+    }
+
+    if (action->type == MCU_CMD_ACTION_BAUD_PROBE_ENTER)
+    {
+        if (rc == RT_EOK && reconfigured)
+        {
+            rt_tick_t now = rt_tick_get();
+            s_probe_state = PROBE_ACTIVE;
+            s_probe_idle_deadline = probe_cap_idle_deadline(now, idle_ms, s_probe_total_deadline);
+            s_probe_hw_busy = RT_FALSE;
+            rt_hw_interrupt_enable(level);
+            return;
+        }
+        if (!reconfig_attempted)
+        {
+            s_probe_state = PROBE_IDLE;
+            s_probe_sid[0] = '\0';
+            s_probe_orig_eff = 0U;
+            rt_strncpy(s_probe_err, rc == -RT_ETIMEOUT ? "TX_TIMEOUT" : "TX_FAIL",
+                       sizeof(s_probe_err) - 1U);
+            s_probe_hw_busy = RT_FALSE;
+            rt_hw_interrupt_enable(level);
+            return;
+        }
+        rt_hw_interrupt_enable(level);
+        if (!reverted && param_baud_is_valid(orig_eff))
+        {
+            reverted = (pc_rs232_set_baudrate(orig_eff) == RT_EOK) ? RT_TRUE : RT_FALSE;
+            pc_rs232_flush_rx();
+            probe_discard_parsers();
+        }
+        level = rt_hw_interrupt_disable();
+        if (s_probe_state == PROBE_SWITCHING && s_probe_txn_seq == action->txn_seq &&
+            rt_strcmp(s_probe_sid, action->sid) == 0)
+        {
+            s_probe_reverts++;
+            if (reverted)
+            {
+                s_probe_state = PROBE_IDLE;
+                s_probe_sid[0] = '\0';
+                s_probe_orig_eff = 0U;
+                rt_strncpy(s_probe_err, "SWITCH_REVERTED", sizeof(s_probe_err) - 1U);
+            }
+            else
+            {
+                s_probe_state = PROBE_REVERT_FAILED;
+                s_probe_reopen_required = RT_TRUE;
+                s_probe_revert_fail_tick = rt_tick_get();
+                s_probe_revert_retry_cnt = 0U;
+                rt_strncpy(s_probe_err, "REVERT_FAIL", sizeof(s_probe_err) - 1U);
+            }
+        }
+        s_probe_hw_busy = RT_FALSE;
+        rt_hw_interrupt_enable(level);
+        return;
+    }
+
+    /* PROBE_REVERTING completion path */
+    if (rc == RT_EOK && reconfigured)
+    {
+        s_probe_state = PROBE_IDLE;
+        s_probe_sid[0] = '\0';
+        s_probe_orig_eff = 0U;
+        s_probe_reopen_required = RT_FALSE;
+        rt_strncpy(s_probe_err, "NONE", sizeof(s_probe_err) - 1U);
+        s_probe_hw_busy = RT_FALSE;
+        rt_hw_interrupt_enable(level);
+        return;
+    }
+    rt_hw_interrupt_enable(level);
+
+    /* Emergency hardware recovery back to orig_eff if restore failed or TX errored. */
+    if (!reconfig_attempted || !reconfigured)
+    {
+        rt_bool_t r_ok = RT_FALSE;
+        rt_err_t r_rc = pc_rs232_send_and_reconfig_guarded(RT_NULL, 0U, orig_eff, 0U, 200U,
+                                                            RT_NULL, RT_NULL,
+                                                            RT_NULL, &r_ok, RT_NULL, RT_NULL);
+        reconfigured = (r_rc == RT_EOK && r_ok) ? RT_TRUE : RT_FALSE;
+        if (!reconfigured && r_rc == -RT_EBUSY)
+        {
+            reconfigured = (pc_rs232_set_baudrate(orig_eff) == RT_EOK) ? RT_TRUE : RT_FALSE;
+        }
+        pc_rs232_flush_rx();
+        probe_discard_parsers();
+    }
+    level = rt_hw_interrupt_disable();
+    if (s_probe_txn_seq == action->txn_seq && rt_strcmp(s_probe_sid, action->sid) == 0)
+    {
+        if (reconfigured)
+        {
+            const char *err_reason = "NONE";
+            if (!written)
+            {
+                err_reason = "RESTORE_TX_FAIL";
+            }
+            else if (!reconfig_attempted && rc == -RT_ETIMEOUT)
+            {
+                err_reason = "RESTORE_TX_DRAIN_TIMEOUT";
+            }
+            else
+            {
+                err_reason = "RESTORE_RECONF_RECOVERED";
+            }
+            s_probe_state = PROBE_IDLE;
+            s_probe_sid[0] = '\0';
+            s_probe_orig_eff = 0U;
+            s_probe_reopen_required = RT_FALSE;
+            s_probe_revert_retry_cnt = 0U;
+            rt_strncpy(s_probe_err, err_reason, sizeof(s_probe_err) - 1U);
+            s_probe_err[sizeof(s_probe_err) - 1U] = '\0';
+        }
+        else
+        {
+            s_probe_state = PROBE_REVERT_FAILED;
+            s_probe_reopen_required = RT_TRUE;
+            s_probe_revert_fail_tick = rt_tick_get();
+            s_probe_revert_retry_cnt = 0U;
+            rt_strncpy(s_probe_err, "REVERT_FAIL", sizeof(s_probe_err) - 1U);
+        }
+    }
+    s_probe_hw_busy = RT_FALSE;
+    rt_hw_interrupt_enable(level);
+}
+
+void mcu_local_cmd_baud_probe_poll(void)
+{
+    rt_base_t level;
+    rt_bool_t need_revert = RT_FALSE;
+    rt_bool_t is_failed_retry = RT_FALSE;
+    rt_uint32_t orig_eff = 0U;
+    rt_uint32_t claim_seq = 0U;
+    char sid[12];
+    const char *reason = "IDLE_TIMEOUT";
+    rt_tick_t now = rt_tick_get();
+
+    level = rt_hw_interrupt_disable();
+    if (probe_state_is_open_guard(s_probe_state) && probe_expired_locked(now))
+    {
+        reason = ((rt_int32_t)(now - s_probe_total_deadline) >= 0) ?
+                 "TOTAL_TIMEOUT" : "IDLE_TIMEOUT";
+        s_probe_state = PROBE_REVERTING;
+        s_probe_txn_seq++;
+        s_probe_revert_pending_seq = 0U;
+        s_probe_reverts++;
+        rt_strncpy(s_probe_err, reason, sizeof(s_probe_err) - 1U);
+        if (s_probe_hw_busy)
+        {
+            s_probe_hw_cancel = RT_TRUE;
+            rt_hw_interrupt_enable(level);
+            return;
+        }
+        s_probe_hw_busy = RT_TRUE;
+        claim_seq = s_probe_txn_seq;
+        orig_eff = s_probe_orig_eff;
+        rt_strncpy(sid, s_probe_sid, sizeof(sid) - 1U);
+        sid[sizeof(sid) - 1U] = '\0';
+        need_revert = RT_TRUE;
+    }
+    else if (s_probe_state == PROBE_REVERTING && !s_probe_hw_busy)
+    {
+        /* Give queued RESTORE response action up to 500 ms to transmit OK before poll takes over. */
+        if (s_probe_revert_pending_seq == s_probe_txn_seq &&
+            (rt_int32_t)(now - s_probe_revert_pending_tick) < (rt_int32_t)rt_tick_from_millisecond(500U))
+        {
+            rt_hw_interrupt_enable(level);
+            return;
+        }
+        if (s_probe_revert_pending_seq == s_probe_txn_seq)
+        {
+            s_probe_revert_pending_seq = 0U;
+            rt_strncpy(s_probe_err, "RESTORE_TAKEOVER", sizeof(s_probe_err) - 1U);
+        }
+        s_probe_hw_busy = RT_TRUE;
+        claim_seq = s_probe_txn_seq;
+        orig_eff = s_probe_orig_eff;
+        rt_strncpy(sid, s_probe_sid, sizeof(sid) - 1U);
+        sid[sizeof(sid) - 1U] = '\0';
+        need_revert = RT_TRUE;
+    }
+    else if (s_probe_state == PROBE_REVERT_FAILED && !s_probe_hw_busy &&
+             s_probe_revert_retry_cnt < 5U &&
+             (rt_int32_t)(now - s_probe_revert_fail_tick) >= (rt_int32_t)rt_tick_from_millisecond(1000U))
+    {
+        /* Bounded autonomous hardware reopen retries while closed-port revert remains locked. */
+        s_probe_hw_busy = RT_TRUE;
+        s_probe_revert_retry_cnt++;
+        s_probe_revert_fail_tick = now;
+        claim_seq = s_probe_txn_seq;
+        orig_eff = s_probe_orig_eff;
+        rt_strncpy(sid, s_probe_sid, sizeof(sid) - 1U);
+        sid[sizeof(sid) - 1U] = '\0';
+        need_revert = RT_TRUE;
+        is_failed_retry = RT_TRUE;
+    }
+    rt_hw_interrupt_enable(level);
+    if (!need_revert) return;
+
+    {
+        rt_bool_t hw_ok = RT_TRUE;
+        if (is_failed_retry || s_probe_reopen_required || (param_baud_is_valid(orig_eff) && pc_rs232_get_baudrate() != orig_eff))
+        {
+            rt_bool_t reconf = RT_FALSE;
+            rt_err_t rc = pc_rs232_send_and_reconfig_guarded(RT_NULL, 0U, orig_eff, 0U, 200U,
+                                                             RT_NULL, RT_NULL,
+                                                             RT_NULL, &reconf, RT_NULL, RT_NULL);
+            if (rc == RT_EOK && reconf)
+            {
+                hw_ok = RT_TRUE;
+            }
+            else if (rc == -RT_EBUSY)
+            {
+                hw_ok = (pc_rs232_set_baudrate(orig_eff) == RT_EOK) ? RT_TRUE : RT_FALSE;
+            }
+            else
+            {
+                hw_ok = RT_FALSE;
+            }
+        }
+        pc_rs232_flush_rx();
+        probe_discard_parsers();
+
+        level = rt_hw_interrupt_disable();
+        if (is_failed_retry)
+        {
+            if (s_probe_state == PROBE_REVERT_FAILED && s_probe_txn_seq == claim_seq &&
+                rt_strcmp(s_probe_sid, sid) == 0 && hw_ok)
+            {
+                s_probe_state = PROBE_IDLE;
+                s_probe_sid[0] = '\0';
+                s_probe_orig_eff = 0U;
+                s_probe_reopen_required = RT_FALSE;
+                s_probe_revert_retry_cnt = 0U;
+                rt_strncpy(s_probe_err, "REVERT_RECOVERED", sizeof(s_probe_err) - 1U);
+            }
+        }
+        else if (s_probe_state == PROBE_REVERTING && s_probe_txn_seq == claim_seq &&
+                 rt_strcmp(s_probe_sid, sid) == 0)
+        {
+            if (hw_ok)
+            {
+                s_probe_state = PROBE_IDLE;
+                s_probe_sid[0] = '\0';
+                s_probe_orig_eff = 0U;
+                s_probe_reopen_required = RT_FALSE;
+                s_probe_revert_retry_cnt = 0U;
+            }
+            else
+            {
+                s_probe_state = PROBE_REVERT_FAILED;
+                s_probe_reopen_required = RT_TRUE;
+                s_probe_revert_fail_tick = rt_tick_get();
+                s_probe_revert_retry_cnt = 0U;
+                rt_strncpy(s_probe_err, "REVERT_FAIL", sizeof(s_probe_err) - 1U);
+            }
+        }
+        s_probe_hw_busy = RT_FALSE;
+        rt_hw_interrupt_enable(level);
+    }
+}
+
+static rt_bool_t cmd_is_diag_allowed(const char *cmd)
+{
+    if (cmd_is_query(cmd, "AT+MCUBAUDPROBE") ||
+        rt_strncmp(cmd, "AT+MCUBAUDPROBE=RESTORE,", 24U) == 0 ||
+        rt_strncmp(cmd, "AT+MCUBAUDPROBE=ABORT", 21U) == 0 ||
+        rt_strncmp(cmd, "AT+MCULINKCHK=", 14U) == 0)
+    {
+        return RT_TRUE;
+    }
+    return (cmd_is_query(cmd, "AT+MCUVER") ||
+            cmd_is_query(cmd, "AT+MCUHELLO") ||
+            cmd_is_query(cmd, "AT+MCUCAP") ||
+            cmd_is_query(cmd, "AT+MCURS232") ||
+            cmd_is_query(cmd, "AT+MCUBAUD") ||
+            cmd_is_query(cmd, "AT+MCUMODE") ||
+            cmd_is_query(cmd, "AT+SETWORKMODE") ||
+            cmd_is_query(cmd, "AT+MCUCFG") ||
+            cmd_is_query(cmd, "AT+MCUSTAT") ||
+            cmd_is_query(cmd, "AT+MCUSELFTEST") ||
+            cmd_is_query(cmd, "AT+MCUOTASTAT") ||
+            cmd_is_query(cmd, "AT+MCUNTNUPG") ||
+            cmd_is_query(cmd, "AT+MCUBTIDENT") ||
+            cmd_is_query(cmd, "AT+MCUID") ||
+            cmd_is_query(cmd, "AT+MCUPCCFG") ||
+            cmd_is_query(cmd, "AT+MCUNTNLOCK")) ? RT_TRUE : RT_FALSE;
+}
+
 rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
                                    char *response, rt_size_t response_size,
                                    mcu_cmd_action_t *action,
@@ -1546,13 +2614,42 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
     }
     action->type = MCU_CMD_ACTION_NONE;
     action->value = 0U;
+    action->sid[0] = '\0';
+    action->txn_seq = 0U;
     response[0] = '\0';
+    if (channel == MCU_CMD_CHANNEL_RS232 && line_len > 6U &&
+        !(line[0] == 'A' && line[1] == 'T' && line[2] == '+'))
+    {
+        rt_size_t skip = 0U;
+        while (skip < line_len && skip < 16U)
+        {
+            rt_uint8_t g = line[skip];
+            if ((g >= '0' && g <= '9') || (g >= 'A' && g <= 'Z') || (g >= 'a' && g <= 'z'))
+            {
+                break;
+            }
+            skip++;
+        }
+        if (skip > 0U && (line_len - skip) >= 6U &&
+            (memcmp(line + skip, "AT+MCU", 6U) == 0 ||
+             ((line_len - skip) >= 14U && memcmp(line + skip, "AT+SETWORKMODE", 14U) == 0)))
+        {
+            line += skip;
+            line_len -= skip;
+        }
+    }
     if (line_len == 0U || line_len >= sizeof(cmd))
     {
         return RT_FALSE;
     }
     rt_memcpy(cmd, line, line_len);
     cmd[line_len] = '\0';
+
+    if (!mcu_local_cmd_baud_probe_is_idle() && !cmd_is_diag_allowed(cmd))
+    {
+        cmd_error(response, response_size, 6);
+        return RT_TRUE;
+    }
 
     if (bt_identity_command_ch(cmd, response, response_size,
                                channel == MCU_CMD_CHANNEL_BLE ? 1 : 0) ||
@@ -1565,6 +2662,8 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
         handle_host(cmd, response, response_size) ||
         handle_port(cmd, response, response_size) ||
         handle_baud(cmd, response, response_size, action) ||
+        handle_baud_probe(cmd, response, response_size, action, channel) ||
+        handle_link_chk(cmd, response, response_size, channel) ||
         handle_raw_pack(cmd, response, response_size) ||
         handle_dns(cmd, response, response_size) ||
         handle_rx_mode(cmd, response, response_size) ||
@@ -1616,7 +2715,7 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
     }
     if (rt_strcmp(cmd, "AT+MCUNTNUPG=ENTER") == 0)
     {
-        if (app_flash_op_is_busy())
+        if (app_flash_op_is_busy() || !mcu_local_cmd_baud_probe_is_idle())
         {
             cmd_error(response, response_size, 6);
         }

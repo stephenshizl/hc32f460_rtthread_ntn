@@ -30,6 +30,7 @@
 static rt_device_t            _serial_dev       = RT_NULL;
 static struct rt_semaphore    _sem_rx;
 static struct rt_mutex        _mutex_tx;
+static struct rt_mutex        _mutex_hw_op;
 static rt_thread_t            _rx_thread        = RT_NULL;
 
 static rt_uint8_t             _rx_frame_buf[RS232_RX_FRAME_MAX_SZ];
@@ -38,6 +39,7 @@ static rt_bool_t              _loopback_enabled = RT_FALSE;
 static rt_bool_t              _inited           = RT_FALSE;
 
 static rt_uint32_t            _current_baud     = RS232_DEFAULT_BAUDRATE;
+static volatile rt_uint32_t   _rx_flush_gen     = 0;
 static volatile rt_uint32_t   _stat_rx_frames   = 0;
 static volatile rt_uint32_t   _stat_rx_bytes    = 0;
 static volatile rt_uint32_t   _stat_tx_frames   = 0;
@@ -95,6 +97,7 @@ static void rs232_rx_thread_entry(void *parameter)
         task_wdt_heartbeat_by_name("rs232");
 
         rt_size_t frame_len = 0;
+        rt_uint32_t flush_gen = _rx_flush_gen;
 
         while (1)
         {
@@ -104,6 +107,12 @@ static void rs232_rx_thread_entry(void *parameter)
                                        &_rx_frame_buf[frame_len],
                                        sizeof(_rx_frame_buf) - frame_len)) > 0U)
             {
+                if (_rx_flush_gen != flush_gen)
+                {
+                    frame_len = 0U;
+                    flush_gen = _rx_flush_gen;
+                    continue;
+                }
                 frame_len += n;
                 if (frame_len == sizeof(_rx_frame_buf))
                 {
@@ -125,8 +134,17 @@ static void rs232_rx_thread_entry(void *parameter)
                 /* Idle timeout expired! Inter-character gap reached -> Frame complete! */
                 break;
             }
+            if (_rx_flush_gen != flush_gen)
+            {
+                frame_len = 0U;
+                flush_gen = _rx_flush_gen;
+            }
         }
 
+        if (_rx_flush_gen != flush_gen)
+        {
+            frame_len = 0U;
+        }
         if (frame_len > 0)
         {
             rs232_dispatch_chunk(frame_len);
@@ -179,6 +197,7 @@ int pc_rs232_init(void)
     /* 4. Initialize synchronization primitives */
     rt_sem_init(&_sem_rx, "s232_rx", 0, RT_IPC_FLAG_PRIO);
     rt_mutex_init(&_mutex_tx, "m232_tx", RT_IPC_FLAG_PRIO);
+    rt_mutex_init(&_mutex_hw_op, "m232_hw", RT_IPC_FLAG_PRIO);
 
     /* 5. Set receive indication callback */
     rt_device_set_rx_indicate(_serial_dev, rs232_rx_ind);
@@ -225,9 +244,20 @@ rt_size_t pc_rs232_send(const void *buf, rt_size_t len)
         return 0;
     }
 
-    if (rt_mutex_take(&_mutex_tx, RT_WAITING_FOREVER) == RT_EOK)
+    if (rt_mutex_take(&_mutex_tx, rt_tick_from_millisecond(500U)) == RT_EOK)
     {
-        sent = rt_device_write(_serial_dev, 0, buf, len);
+        const rt_uint8_t *bytes = (const rt_uint8_t *)buf;
+        if (len > 2U && bytes[0] == '\r' && bytes[1] == '\n' && bytes[2] == '+')
+        {
+            rt_size_t head = rt_device_write(_serial_dev, 0, bytes, 2U);
+            (void)pc_rs232_wait_tx_complete(20U);
+            rt_thread_mdelay(1U);
+            sent = head + rt_device_write(_serial_dev, 0, bytes + 2U, len - 2U);
+        }
+        else
+        {
+            sent = rt_device_write(_serial_dev, 0, buf, len);
+        }
         if (sent > 0)
         {
             _last_activity_tick = rt_tick_get();
@@ -252,14 +282,12 @@ rt_size_t pc_rs232_send_str(const char *str)
     return pc_rs232_send(str, rt_strlen(str));
 }
 
-/**
- * @brief Set RS232 baudrate dynamically
- */
-rt_err_t pc_rs232_set_baudrate(rt_uint32_t baud_rate)
+static rt_err_t pc_rs232_set_baudrate_locked(rt_uint32_t baud_rate)
 {
+    static rt_bool_t s_reopen_needed = RT_FALSE;
     struct serial_configure cfg = RT_SERIAL_CONFIG_DEFAULT;
 
-    if (!_inited || !_serial_dev)
+    if (!_inited || !_serial_dev || !param_baud_is_valid(baud_rate))
     {
         return -RT_ERROR;
     }
@@ -269,15 +297,206 @@ rt_err_t pc_rs232_set_baudrate(rt_uint32_t baud_rate)
     cfg.stop_bits = STOP_BITS_1;
     cfg.parity    = PARITY_NONE;
 
-    if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) == RT_EOK)
+    /* Only use in-place reconfigure while the serial device remains open.
+     * Once closed for recovery, RT-Thread V1 CTRL_CONFIG returns EOK in software
+     * without touching hardware, so recovery MUST run close->config->open->rx_ind. */
+    if (!s_reopen_needed)
     {
+        if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) == RT_EOK)
+        {
+            _current_baud = baud_rate;
+            LOG_I("PC RS232 baudrate updated to: %u bps", baud_rate);
+            return RT_EOK;
+        }
+        (void)rt_device_close(_serial_dev);
+        s_reopen_needed = RT_TRUE;
+    }
+
+    if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) == RT_EOK &&
+        rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RT_DEVICE_FLAG_INT_RX) == RT_EOK)
+    {
+        rt_device_set_rx_indicate(_serial_dev, rs232_rx_ind);
+        s_reopen_needed = RT_FALSE;
         _current_baud = baud_rate;
-        LOG_I("PC RS232 baudrate updated to: %u bps", baud_rate);
+        LOG_W("PC RS232 recovered baudrate %u bps via DeInit cycle", baud_rate);
         return RT_EOK;
     }
 
     LOG_E("Failed to update baudrate to %u bps", baud_rate);
     return -RT_ERROR;
+}
+
+/**
+ * @brief Set RS232 baudrate dynamically
+ */
+rt_err_t pc_rs232_set_baudrate(rt_uint32_t baud_rate)
+{
+    rt_err_t result;
+
+    if (!_inited || !_serial_dev || !param_baud_is_valid(baud_rate))
+    {
+        return -RT_ERROR;
+    }
+    if (rt_mutex_take(&_mutex_hw_op, rt_tick_from_millisecond(2000U)) != RT_EOK)
+    {
+        return -RT_EBUSY;
+    }
+    if (rt_mutex_take(&_mutex_tx, rt_tick_from_millisecond(500U)) != RT_EOK)
+    {
+        rt_mutex_release(&_mutex_hw_op);
+        return -RT_EBUSY;
+    }
+    result = pc_rs232_set_baudrate_locked(baud_rate);
+    rt_mutex_release(&_mutex_tx);
+    rt_mutex_release(&_mutex_hw_op);
+    return result;
+}
+
+void pc_rs232_flush_rx(void)
+{
+    rt_uint8_t discard[64];
+    rt_uint32_t cap;
+
+    if (!_inited || !_serial_dev)
+    {
+        return;
+    }
+    _rx_flush_gen++;
+    for (cap = 0U; cap < 64U && rt_device_read(_serial_dev, 0, discard, sizeof(discard)) > 0U; cap++)
+    {
+    }
+    USART_ClearStatus(CM_USART1, (USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN));
+    for (cap = 0U; cap < 64U && rt_sem_trytake(&_sem_rx) == RT_EOK; cap++)
+    {
+    }
+}
+
+rt_err_t pc_rs232_send_and_reconfig_guarded(const void *buf, rt_size_t len,
+                                            rt_uint32_t new_baud, rt_uint32_t orig_baud,
+                                            rt_uint32_t tx_wait_ms,
+                                            pc_rs232_reconfig_guard_t pre_switch_guard,
+                                            void *guard_ctx,
+                                            rt_bool_t *out_written, rt_bool_t *out_reconfigured,
+                                            rt_bool_t *out_reconfig_attempted, rt_bool_t *out_reverted)
+{
+    rt_err_t result = RT_EOK;
+    rt_size_t sent = 0;
+
+    if (out_written) *out_written = RT_FALSE;
+    if (out_reconfigured) *out_reconfigured = RT_FALSE;
+    if (out_reconfig_attempted) *out_reconfig_attempted = RT_FALSE;
+    if (out_reverted) *out_reverted = RT_FALSE;
+    if (!_inited || !_serial_dev || !param_baud_is_valid(new_baud))
+    {
+        return -RT_EINVAL;
+    }
+    if (rt_mutex_take(&_mutex_hw_op, rt_tick_from_millisecond(200U)) != RT_EOK)
+    {
+        return -RT_EBUSY;
+    }
+    if (rt_mutex_take(&_mutex_tx, rt_tick_from_millisecond(500U)) != RT_EOK)
+    {
+        rt_mutex_release(&_mutex_hw_op);
+        return -RT_EBUSY;
+    }
+
+    if (pre_switch_guard != RT_NULL && !pre_switch_guard(guard_ctx))
+    {
+        rt_mutex_release(&_mutex_tx);
+        rt_mutex_release(&_mutex_hw_op);
+        return -RT_ETIMEOUT;
+    }
+
+    if (buf != RT_NULL && len > 0U)
+    {
+        const rt_uint8_t *bytes = (const rt_uint8_t *)buf;
+        if (len > 2U && bytes[0] == '\r' && bytes[1] == '\n' && bytes[2] == '+')
+        {
+            volatile rt_uint32_t idle_spin;
+            rt_size_t head = rt_device_write(_serial_dev, 0, bytes, 2U);
+            (void)pc_rs232_wait_tx_complete(20U);
+            for (idle_spin = 0U; idle_spin < 45000U; ++idle_spin)
+            {
+            }
+            sent = head + rt_device_write(_serial_dev, 0, bytes + 2U, len - 2U);
+        }
+        else
+        {
+            sent = rt_device_write(_serial_dev, 0, buf, len);
+        }
+        if (sent > 0U)
+        {
+            _last_activity_tick = rt_tick_get();
+            _stat_tx_frames++;
+            _stat_tx_bytes += sent;
+        }
+        if (sent != len)
+        {
+            result = -RT_EIO;
+        }
+        else
+        {
+            if (out_written) *out_written = RT_TRUE;
+            if (!pc_rs232_wait_tx_complete(tx_wait_ms > 0U ? tx_wait_ms : 200U))
+            {
+                result = -RT_ETIMEOUT;
+            }
+        }
+    }
+
+    if (result == RT_EOK)
+    {
+        rt_thread_mdelay(2U);
+        pc_rs232_flush_rx();
+        if (pre_switch_guard != RT_NULL && !pre_switch_guard(guard_ctx))
+        {
+            result = -RT_ETIMEOUT;
+        }
+        else
+        {
+            if (out_reconfig_attempted) *out_reconfig_attempted = RT_TRUE;
+            if (pc_rs232_set_baudrate_locked(new_baud) == RT_EOK)
+            {
+                pc_rs232_flush_rx();
+                if (out_reconfigured) *out_reconfigured = RT_TRUE;
+            }
+            else
+            {
+                result = -RT_ERROR;
+                if (param_baud_is_valid(orig_baud) && orig_baud != new_baud)
+                {
+                    if (pc_rs232_set_baudrate_locked(orig_baud) == RT_EOK)
+                    {
+                        pc_rs232_flush_rx();
+                        if (out_reverted) *out_reverted = RT_TRUE;
+                    }
+                }
+            }
+        }
+    }
+
+    rt_mutex_release(&_mutex_tx);
+    rt_mutex_release(&_mutex_hw_op);
+    return result;
+}
+
+rt_err_t pc_rs232_send_and_reconfig_ex(const void *buf, rt_size_t len,
+                                       rt_uint32_t new_baud, rt_uint32_t orig_baud,
+                                       rt_uint32_t tx_wait_ms,
+                                       rt_bool_t *out_written, rt_bool_t *out_reconfigured,
+                                       rt_bool_t *out_reconfig_attempted, rt_bool_t *out_reverted)
+{
+    return pc_rs232_send_and_reconfig_guarded(buf, len, new_baud, orig_baud, tx_wait_ms,
+                                              RT_NULL, RT_NULL, out_written, out_reconfigured,
+                                              out_reconfig_attempted, out_reverted);
+}
+
+rt_err_t pc_rs232_send_and_reconfig(const void *buf, rt_size_t len,
+                                    rt_uint32_t new_baud, rt_uint32_t tx_wait_ms,
+                                    rt_bool_t *out_written, rt_bool_t *out_reconfigured)
+{
+    return pc_rs232_send_and_reconfig_ex(buf, len, new_baud, 0U, tx_wait_ms,
+                                         out_written, out_reconfigured, RT_NULL, RT_NULL);
 }
 
 rt_uint32_t pc_rs232_get_baudrate(void)
@@ -376,12 +595,12 @@ static int rs232_baud(int argc, char **argv)
 {
     if (argc < 2)
     {
-        rt_kprintf("Usage: rs232_baud <9600|19200|38400|57600|115200>\r\n");
+        rt_kprintf("Usage: rs232_baud <9600|19200|38400|57600|115200|128000|256000>\r\n");
         return -1;
     }
 
     rt_uint32_t baud = (rt_uint32_t)atoi(argv[1]);
-    if (baud == 0)
+    if (!param_baud_is_valid(baud))
     {
         rt_kprintf("Invalid baudrate: %s\r\n", argv[1]);
         return -1;
