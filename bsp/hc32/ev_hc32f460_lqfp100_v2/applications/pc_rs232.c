@@ -337,8 +337,18 @@ int pc_rs232_init(void)
                                   10);
     if (!_rx_thread)
     {
+        rt_err_t close_ret;
+
         LOG_E("Failed to create rs232_rx thread");
-        return -RT_ERROR;
+        rt_device_set_rx_indicate(_serial_dev, RT_NULL);
+        hc32_uart_register_ovf_cb(RS232_UART_NAME, RT_NULL);
+        close_ret = rt_device_close(_serial_dev);
+        rt_sem_detach(&_sem_rx);
+        rt_mutex_detach(&_mutex_tx);
+        rt_mutex_detach(&_mutex_hw_op);
+        _current_baud = 0U;
+        _inited = RT_FALSE;
+        return (close_ret == -RT_EBUSY) ? -RT_EBUSY : -RT_ERROR;
     }
     rt_thread_startup(_rx_thread);
 
@@ -749,32 +759,63 @@ rt_bool_t pc_rs232_is_rx_ready(void)
 rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out)
 {
     hc32_uart_rx_diag_t raw;
+    rt_uint32_t attempt;
 
     if (out == RT_NULL)
     {
         return RT_FALSE;
     }
     rt_memset(out, 0, sizeof(*out));
-    if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &raw))
+    for (attempt = 0U; attempt < 3U; attempt++)
     {
-        out->valid = RT_FALSE;
-        return RT_FALSE;
+        rt_bool_t inited_before = _inited;
+        rt_device_t dev_before = _serial_dev;
+        rt_uint16_t flag_before = (dev_before != RT_NULL) ? dev_before->open_flag : 0U;
+        rt_bool_t got = hc32_uart_get_rx_diag(RS232_UART_NAME, &raw);
+        rt_bool_t inited_after = _inited;
+        rt_device_t dev_after = _serial_dev;
+        rt_uint16_t flag_after = (dev_after != RT_NULL) ? dev_after->open_flag : 0U;
+
+        if (!got)
+        {
+            out->valid = RT_FALSE;
+            return RT_FALSE;
+        }
+        /* Re-sample if device flags or init state shifted while capturing driver snapshot. */
+        if (inited_before != inited_after || dev_before != dev_after || flag_before != flag_after)
+        {
+            continue;
+        }
+        out->fe = raw.fe;
+        out->pe = raw.pe;
+        out->ore = raw.ore;
+        out->dma_ovf = raw.dma_ovf;
+        out->dma_err = raw.dma_req_err + raw.dma_trn_err + raw.dma_cursor_err;
+        out->dma_op_fail = raw.dma_op_fail;
+        out->published = raw.published;
+        out->max_backlog = raw.max_backlog;
+        out->epoch = raw.epoch;
+        out->dma_active = raw.dma_active;
+        out->dma_quarantined = raw.dma_quarantined;
+#ifdef BSP_UART1_RX_USING_DMA
+        out->rx_ready = (inited_after && dev_after != RT_NULL &&
+                         (flag_after & RT_DEVICE_OFLAG_OPEN) &&
+                         !(flag_after & RT_DEVICE_OFLAG_QUARANTINE) &&
+                         raw.dma_active && !raw.dma_quarantined)
+                        ? RT_TRUE : RT_FALSE;
+#else
+        out->rx_ready = (inited_after && dev_after != RT_NULL &&
+                         (flag_after & RT_DEVICE_OFLAG_OPEN) &&
+                         !(flag_after & RT_DEVICE_OFLAG_QUARANTINE))
+                        ? RT_TRUE : RT_FALSE;
+#endif
+        out->total = out->fe + out->pe + out->ore + out->dma_ovf + out->dma_err;
+        out->valid = RT_TRUE;
+        return RT_TRUE;
     }
-    out->fe = raw.fe;
-    out->pe = raw.pe;
-    out->ore = raw.ore;
-    out->dma_ovf = raw.dma_ovf;
-    out->dma_err = raw.dma_req_err + raw.dma_trn_err + raw.dma_cursor_err;
-    out->dma_op_fail = raw.dma_op_fail;
-    out->published = raw.published;
-    out->max_backlog = raw.max_backlog;
-    out->epoch = raw.epoch;
-    out->dma_active = raw.dma_active;
-    out->dma_quarantined = raw.dma_quarantined;
-    out->rx_ready = pc_rs232_is_rx_ready();
-    out->total = out->fe + out->pe + out->ore + out->dma_ovf + out->dma_err;
-    out->valid = RT_TRUE;
-    return RT_TRUE;
+    out->valid = RT_FALSE;
+    out->rx_ready = RT_FALSE;
+    return RT_FALSE;
 }
 
 rt_bool_t pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out)

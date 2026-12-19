@@ -538,10 +538,13 @@ static rt_bool_t s_baud_change_pending = RT_FALSE;
 
 static int g_open_calls = 0, g_close_calls = 0, g_cfg_calls = 0, g_clr_calls = 0;
 static int g_save_calls = 0, g_rx_ind_calls = 0, g_ovf_cb_calls = 0;
+static int g_sem_detach_calls = 0, g_mutex_detach_calls = 0, g_thread_create_calls = 0, g_thread_fail_left = 0;
 static int g_fail_open_ebusy_left = 0;
 static int g_fail_close_ebusy_left = 0;
 static int g_fail_hw_cfg_left = 0;
+static int g_close_ok_then_fail = 0;
 static int g_drv_active = 0, g_drv_quarantined = 0;
+static int g_diag_flip_once = 0;
 static rt_uint32_t g_saved_baud = 256000U;
 static rt_uint32_t g_hist_ovf = 7U;
 
@@ -557,8 +560,15 @@ static rt_tick_t rt_tick_get(void) { return 100U; }
 static rt_base_t rt_hw_interrupt_disable(void) { return 0; }
 static void rt_hw_interrupt_enable(rt_base_t l) { (void)l; }
 static void rt_sem_init(int *s, const char *n, int v, int f) { (void)s;(void)n;(void)v;(void)f; }
+static void rt_sem_detach(int *s) { (void)s; g_sem_detach_calls++; }
 static void rt_mutex_init(int *m, const char *n, int f) { (void)m;(void)n;(void)f; }
-static rt_thread_t rt_thread_create(const char *n, void (*e)(void*), void *p, int sz, int pr, int t) { (void)n;(void)e;(void)p;(void)sz;(void)pr;(void)t; return (rt_thread_t)1; }
+static void rt_mutex_detach(int *m) { (void)m; g_mutex_detach_calls++; }
+static rt_thread_t rt_thread_create(const char *n, void (*e)(void*), void *p, int sz, int pr, int t) {
+    (void)n;(void)e;(void)p;(void)sz;(void)pr;(void)t;
+    g_thread_create_calls++;
+    if (g_thread_fail_left > 0) { g_thread_fail_left--; return NULL; }
+    return (rt_thread_t)1;
+}
 static void rt_thread_startup(rt_thread_t t) { (void)t; }
 static void rs232_rx_thread_entry(void *p) { (void)p; }
 static rt_err_t rs232_rx_ind(rt_device_t d, rt_size_t s) { (void)d;(void)s; return RT_EOK; }
@@ -582,6 +592,10 @@ static rt_bool_t hc32_uart_get_rx_diag(const char *n, hc32_uart_rx_diag_t *out) 
     out->epoch = g_hist_ovf;
     out->dma_active = (g_drv_active && !g_drv_quarantined) ? RT_TRUE : RT_FALSE;
     out->dma_quarantined = g_drv_quarantined ? RT_TRUE : RT_FALSE;
+    if (g_diag_flip_once) {
+        g_diag_flip_once = 0;
+        g_ser.parent.open_flag ^= RT_DEVICE_OFLAG_QUARANTINE;
+    }
     return RT_TRUE;
 }
 static rt_err_t mock_init(rt_device_t d) { (void)d; return RT_EOK; }
@@ -607,6 +621,11 @@ static rt_err_t mock_control(struct rt_serial_device *s, int cmd, void *arg) {
     }
     if (cmd == RT_DEVICE_CTRL_CLR_INT && a == RT_DEVICE_FLAG_DMA_RX) {
         g_clr_calls++;
+        if (g_close_ok_then_fail > 0) {
+            g_close_ok_then_fail--;
+            g_drv_active = 0; g_drv_quarantined = 0;
+            return RT_EOK;
+        }
         if (g_fail_close_ebusy_left > 0) {
             g_fail_close_ebusy_left--;
             g_drv_active = 0; g_drv_quarantined = 1;
@@ -633,8 +652,9 @@ static void reset_ser(void) {
     g_ser.config.bufsz = 4096U;
     _serial_dev = NULL; _inited = RT_FALSE; _current_baud = 0U;
     g_open_calls = g_close_calls = g_cfg_calls = g_clr_calls = g_save_calls = 0;
-    g_fail_open_ebusy_left = g_fail_close_ebusy_left = g_fail_hw_cfg_left = 0;
-    g_drv_active = g_drv_quarantined = 0;
+    g_sem_detach_calls = g_mutex_detach_calls = g_thread_create_calls = g_thread_fail_left = 0;
+    g_fail_open_ebusy_left = g_fail_close_ebusy_left = g_fail_hw_cfg_left = g_close_ok_then_fail = 0;
+    g_drv_active = g_drv_quarantined = g_diag_flip_once = 0;
 }
 
 int main(void) {
@@ -659,40 +679,70 @@ int main(void) {
     /* Cleanup for leak-free test */
     assert(rt_device_close(&g_ser.parent) == RT_EOK && g_ser.serial_rx == NULL);
 
-    /* A3. Runtime baud switch fails -> quarantines; while quarantined, diag preserves history & flags rx_ready=0;
-     *     same-baud completion (shared with BLE) MUST refuse save & APPLIED! */
+    /* A3a. Close fails directly during baud recovery: cfg=1, clr=1, FIFO kept, save=0, same-baud rejected. */
     reset_ser();
     assert(pc_rs232_init() == RT_EOK);
     assert(_current_baud == 256000U && pc_rs232_is_rx_ready() == RT_TRUE);
-    g_fail_hw_cfg_left = 1;      /* force in-place reconfigure failure -> close -> config -> open */
-    g_fail_open_ebusy_left = 1;  /* reopen hits -RT_EBUSY */
-    g_fail_close_ebusy_left = 2; /* both immediate cleanup and next close fail */
+    void *orig_fifo = g_ser.serial_rx;
+    g_fail_hw_cfg_left = 1;
+    g_fail_close_ebusy_left = 1;
     assert(pc_rs232_set_baudrate_locked(115200U) == -RT_EBUSY);
+    assert(g_cfg_calls == 1 && g_clr_calls == 1 && g_ser.serial_rx == orig_fifo);
+    assert(g_fail_close_ebusy_left == 0 && g_save_calls == 0);
     assert(pc_rs232_is_rx_ready() == RT_FALSE);
     assert(pc_rs232_get_rx_diag(&diag) == RT_TRUE);
     assert(diag.dma_ovf == g_hist_ovf && diag.dma_active == RT_FALSE && diag.dma_quarantined == RT_TRUE && diag.rx_ready == RT_FALSE);
-
-    /* Same-baud BLE/shared command path MUST reject while RX is quarantined! */
     s_baud_change_pending = RT_TRUE;
     mcu_local_cmd_complete_baud(256000U, RT_TRUE, out, sizeof(out));
     assert(g_save_calls == 0 && strstr(out, "APPLIED") == NULL && strstr(out, "+MCUERROR:3") != NULL);
-    assert(s_baud_change_pending == RT_FALSE);
+    assert(pc_rs232_set_baudrate_locked(115200U) == RT_EOK);
+    assert(_current_baud == 115200U && pc_rs232_is_rx_ready() == RT_TRUE && g_ser.parent.ref_count == 1);
+    assert(rt_device_close(&g_ser.parent) == RT_EOK);
+
+    /* A3b. Close succeeds, reopen hits -RT_EBUSY, subsequent cleanup fails:
+     *      cfg=2, clr=2, g_fail_open_ebusy_left==0, g_fail_close_ebusy_left==0, FIFO kept, save=0! */
+    reset_ser();
+    assert(pc_rs232_init() == RT_EOK);
+    g_fail_hw_cfg_left = 1;
+    g_close_ok_then_fail = 1;    /* 1st close succeeds */
+    g_fail_open_ebusy_left = 1;  /* reopen fails -RT_EBUSY */
+    g_fail_close_ebusy_left = 1; /* cleanup close fails -RT_EBUSY */
+    assert(pc_rs232_set_baudrate_locked(115200U) == -RT_EBUSY);
+    assert(g_cfg_calls == 2 && g_clr_calls == 2);
+    assert(g_fail_open_ebusy_left == 0 && g_fail_close_ebusy_left == 0 && g_ser.serial_rx != NULL);
+    assert(pc_rs232_is_rx_ready() == RT_FALSE);
+    assert(pc_rs232_get_rx_diag(&diag) == RT_TRUE && diag.dma_quarantined == RT_TRUE && diag.rx_ready == RT_FALSE);
+    s_baud_change_pending = RT_TRUE;
+    mcu_local_cmd_complete_baud(256000U, RT_TRUE, out, sizeof(out));
+    assert(g_save_calls == 0 && strstr(out, "APPLIED") == NULL && strstr(out, "+MCUERROR:3") != NULL);
 
     /* A4. Underlying DMA recovers -> VERY FIRST pc_rs232_set_baudrate_locked() completes cleanup+config+open+rx_ready! */
-    g_fail_close_ebusy_left = 0;
-    g_fail_open_ebusy_left = 0;
     assert(pc_rs232_set_baudrate_locked(115200U) == RT_EOK);
     assert(_current_baud == 115200U && pc_rs232_is_rx_ready() == RT_TRUE);
     assert(g_ser.parent.ref_count == 1 && (g_ser.parent.open_flag & RT_DEVICE_OFLAG_QUARANTINE) == 0);
+    /* Verify single-snapshot retry when open_flag shifts mid-read */
+    g_diag_flip_once = 1;
+    assert(pc_rs232_get_rx_diag(&diag) == RT_TRUE && diag.valid == RT_TRUE);
+    /* Restore flipped flag in mock */
+    g_ser.parent.open_flag ^= RT_DEVICE_OFLAG_QUARANTINE;
     assert(pc_rs232_get_rx_diag(&diag) == RT_TRUE && diag.rx_ready == RT_TRUE && diag.dma_active == RT_TRUE && diag.dma_quarantined == RT_FALSE);
 
     /* Same-baud command now succeeds! */
     s_baud_change_pending = RT_TRUE;
     mcu_local_cmd_complete_baud(115200U, RT_TRUE, out, sizeof(out));
     assert(g_save_calls == 1 && strstr(out, "\"state\":\"APPLIED\"") != NULL);
-
     assert(rt_device_close(&g_ser.parent) == RT_EOK);
-    printf("PASS: test_serial_dma_lifecycle app-layer (init retry, init EBUSY baud=0, single-call recovery, BLE same-baud reject, diag usability)\n");
+
+    /* A5. rt_thread_create() failure cleans up callbacks, sync primitives, and device; retry leaves 1 ref! */
+    reset_ser();
+    g_thread_fail_left = 1;
+    assert(pc_rs232_init() == -RT_ERROR);
+    assert(_inited == RT_FALSE && _current_baud == 0U && g_ser.parent.ref_count == 0 && g_ser.serial_rx == NULL);
+    assert(g_sem_detach_calls == 1 && g_mutex_detach_calls == 2 && g_clr_calls == 1);
+    assert(pc_rs232_init() == RT_EOK);
+    assert(_inited == RT_TRUE && g_ser.parent.ref_count == 1 && pc_rs232_is_rx_ready() == RT_TRUE);
+    assert(rt_device_close(&g_ser.parent) == RT_EOK);
+    printf("PASS: test_serial_dma_lifecycle app-layer (init retry, init EBUSY baud=0, A3a/A3b split, diag snapshot retry, thread_create cleanup)\n");
     return 0;
 }
 """
