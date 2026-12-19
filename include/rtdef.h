@@ -1304,6 +1304,7 @@ enum rt_device_class_type
 #define RT_DEVICE_OFLAG_RDWR            0x003           /**< read and write */
 #define RT_DEVICE_OFLAG_OPEN            0x008           /**< device is opened */
 #define RT_DEVICE_OFLAG_MASK            0xf0f           /**< mask of open flag */
+#define RT_DEVICE_OFLAG_QUARANTINE      0x1000          /**< retained buffer pending confirmed stop/close retry */
 
 /**
  * general device commands

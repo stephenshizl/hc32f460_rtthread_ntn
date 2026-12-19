@@ -227,6 +227,12 @@ static rt_err_t hc32_configure(struct rt_serial_device *serial, struct serial_co
     RT_ASSERT(RT_NULL != serial);
 
     uart = rt_container_of(serial, struct hc32_uart, serial);
+#ifdef RT_SERIAL_USING_DMA
+    if (uart->dma_rx_quarantined)
+    {
+        return -RT_EBUSY;
+    }
+#endif
     USART_UART_StructInit(&uart_init);
     uart_init.u32OverSampleBit = USART_OVER_SAMPLE_8BIT;
     uart_init.u32Baudrate = cfg->baud_rate;
@@ -620,7 +626,7 @@ static void hc32_uart_rxerr_irq_handler(struct hc32_uart *uart)
     RT_ASSERT(RT_NULL != uart);
     RT_ASSERT(RT_NULL != uart->config->Instance);
 #ifdef RT_SERIAL_USING_DMA
-    dma_active = uart->dma_rx_active;
+    dma_active = (uart->dma_rx_active || uart->dma_rx_quarantined) ? RT_TRUE : RT_FALSE;
 #endif
     /* Under DMA RX, never steal a valid byte from RDR inside the error ISR. */
     hc32_uart_latch_err_locked(uart, dma_active ? RT_FALSE : RT_TRUE);
@@ -685,7 +691,7 @@ rt_bool_t hc32_uart_get_rx_diag(const char *name, hc32_uart_rx_diag_t *out)
     out->dma_op_fail = uart->dma_rx_op_fail;
     out->published = uart->dma_rx_published;
     out->max_backlog = uart->dma_rx_max_backlog;
-    out->dma_active = uart->dma_rx_active;
+    out->dma_active = (uart->dma_rx_active && !uart->dma_rx_quarantined) ? RT_TRUE : RT_FALSE;
 #else
     out->dma_ovf = 0U;
     out->dma_req_err = 0U;
@@ -713,7 +719,7 @@ void hc32_uart_latch_rx_err(const char *name)
     }
     level = rt_hw_interrupt_disable();
 #ifdef RT_SERIAL_USING_DMA
-    dma_active = uart->dma_rx_active;
+    dma_active = (uart->dma_rx_active || uart->dma_rx_quarantined) ? RT_TRUE : RT_FALSE;
 #endif
     hc32_uart_latch_err_locked(uart, dma_active ? RT_FALSE : RT_TRUE);
     rt_hw_interrupt_enable(level);
@@ -860,6 +866,7 @@ static rt_err_t hc32_uart_dma_rx_stop_locked(struct hc32_uart *uart)
     if (uart->config->dma_rx == RT_NULL || uart->config->dma_rx->Instance == RT_NULL)
     {
         uart->dma_rx_active = RT_FALSE;
+        uart->dma_rx_quarantined = RT_FALSE;
         uart->dma_rx_hw_cnt_ok = RT_FALSE;
         return RT_EOK;
     }
@@ -872,9 +879,9 @@ static rt_err_t hc32_uart_dma_rx_stop_locked(struct hc32_uart *uart)
     }
     NVIC_DisableIRQ(uart_dma->irq_config.irq_num);
     ll_ret = hc32_dma_ch_cmd_serialized(uart_dma->Instance, uart_dma->channel, DISABLE);
-    if (ll_ret != LL_OK)
+    if (ll_ret != LL_OK || ((uart_dma->Instance->CHEN & (1UL << uart_dma->channel)) != 0UL))
     {
-        /* DMA could not be confirmed stopped: restore IRQs, keep active state and buffer ownership. */
+        /* DMA could not be confirmed stopped: mark quarantined (not active) and retain buffer ownership. */
         if (orig_dma_irq_en != 0U)
         {
             NVIC_EnableIRQ(uart_dma->irq_config.irq_num);
@@ -883,6 +890,9 @@ static rt_err_t hc32_uart_dma_rx_stop_locked(struct hc32_uart *uart)
         {
             NVIC_EnableIRQ(uart->config->rx_timeout->irq_config.irq_num);
         }
+        uart->dma_rx_active = RT_FALSE;
+        uart->dma_rx_hw_cnt_ok = RT_FALSE;
+        uart->dma_rx_quarantined = RT_TRUE;
         uart->dma_rx_op_fail++;
         return -RT_EBUSY;
     }
@@ -913,6 +923,7 @@ static rt_err_t hc32_uart_dma_rx_stop_locked(struct hc32_uart *uart)
     DMA_ClearErrStatus(uart_dma->Instance, req_flag | trn_flag);
     NVIC_ClearPendingIRQ(uart_dma->irq_config.irq_num);
     uart->dma_rx_hw_cnt_ok = RT_FALSE;
+    uart->dma_rx_quarantined = RT_FALSE;
     uart->dma_rx_active = RT_FALSE;
     return RT_EOK;
 }
@@ -937,6 +948,10 @@ static rt_err_t hc32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag
         stc_dma_llp_init_t llp_init;
         struct rt_serial_rx_fifo *rx_fifo = (struct rt_serial_rx_fifo *)serial->serial_rx;
 
+        if (uart->dma_rx_quarantined)
+        {
+            return -RT_EBUSY;
+        }
         RT_ASSERT(RT_NULL != uart->config->rx_timeout->TMR0_Instance);
         RT_ASSERT(RT_NULL != uart->config->dma_rx->Instance);
         RT_ASSERT(RT_NULL != rx_fifo);
@@ -1042,18 +1057,12 @@ static rt_err_t hc32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag
         }
 #endif
 
+        /* Keep RX and RXNE requests disabled until DMA2 CH0 + AOS are confirmed armed,
+         * so no byte can latch RXNE=1 in the mutex-wait/config window before CHEN==1. */
+        USART_FuncCmd(uart->config->Instance, (USART_RX | USART_INT_RX), DISABLE);
         /* Initialization uart rx timeout for short-packet DMA publication */
         hc32_uart_rx_timeout(serial);
 
-        /* Drain any stale RDR byte and clear error flags before arming DMA so RXNE starts
-         * low; otherwise an active line during boot/reopen can leave RXNE=1 and prevent
-         * the edge-triggered AOS/DMA2 request from ever firing. */
-        USART_ClearStatus(uart->config->Instance,
-                          USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN);
-        for (i = 0U; i < 4U && USART_GetStatus(uart->config->Instance, USART_FLAG_RX_FULL) == SET; i++)
-        {
-            (void)USART_ReadData(uart->config->Instance);
-        }
         NVIC_ClearPendingIRQ(uart_dma->irq_config.irq_num);
         NVIC_EnableIRQ(uart_dma->irq_config.irq_num);
         DMA_Cmd(uart_dma->Instance, ENABLE);
@@ -1064,7 +1073,7 @@ static rt_err_t hc32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag
             rt_bool_t ch_stopped;
 
             /* Stop USART DMA request source and notifications before attempting channel disable. */
-            USART_FuncCmd(uart->config->Instance, USART_INT_RX, DISABLE);
+            USART_FuncCmd(uart->config->Instance, (USART_RX | USART_INT_RX), DISABLE);
             NVIC_DisableIRQ(uart_dma->irq_config.irq_num);
             if (uart->config->rx_timeout != RT_NULL && uart->config->rx_timeout->TMR0_Instance != RT_NULL)
             {
@@ -1083,17 +1092,28 @@ static rt_err_t hc32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag
             dis_ret = hc32_dma_ch_cmd_serialized(uart_dma->Instance, uart_dma->channel, DISABLE);
             ch_stopped = ((uart_dma->Instance->CHEN & (1UL << uart_dma->channel)) == 0UL) ? RT_TRUE : RT_FALSE;
             uart->dma_rx_op_fail++;
-            if (dis_ret != LL_OK || !ch_stopped)
-            {
-                /* Channel could not be confirmed stopped: keep active flag so upper layer MUST retain FIFO. */
-                uart->dma_rx_active = RT_TRUE;
-                return -RT_EBUSY;
-            }
             uart->dma_rx_hw_cnt_ok = RT_FALSE;
             uart->dma_rx_active = RT_FALSE;
+            if (dis_ret != LL_OK || !ch_stopped)
+            {
+                /* Channel could not be confirmed stopped: mark quarantined (not active) so upper layer retains FIFO. */
+                uart->dma_rx_quarantined = RT_TRUE;
+                return -RT_EBUSY;
+            }
+            uart->dma_rx_quarantined = RT_FALSE;
             return -RT_ERROR;
         }
+        /* DMA channel is now armed (CHEN==1); clear any residual error/RDR bytes while RX is off,
+         * then enable RX + RXNE together so the first arriving byte triggers a clean rising edge. */
+        USART_ClearStatus(uart->config->Instance,
+                          USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN);
+        for (i = 0U; i < 4U && USART_GetStatus(uart->config->Instance, USART_FLAG_RX_FULL) == SET; i++)
+        {
+            (void)USART_ReadData(uart->config->Instance);
+        }
+        uart->dma_rx_quarantined = RT_FALSE;
         uart->dma_rx_active = RT_TRUE;
+        USART_FuncCmd(uart->config->Instance, (USART_RX | USART_INT_RX), ENABLE);
         return RT_EOK;
     }
     else if (RT_DEVICE_FLAG_DMA_TX == flag)

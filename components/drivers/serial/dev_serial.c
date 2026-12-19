@@ -759,6 +759,11 @@ static rt_err_t rt_serial_open(struct rt_device *dev, rt_uint16_t oflag)
 
     LOG_D("open serial device: 0x%08x with open flag: 0x%04x",
         dev, oflag);
+    if (dev->open_flag & RT_DEVICE_OFLAG_QUARANTINE)
+    {
+        /* Retained DMA buffer must be confirmed stopped via rt_device_close() before reopening. */
+        return -RT_EBUSY;
+    }
     /* check device flag with the open flag */
     if ((oflag & RT_DEVICE_FLAG_DMA_RX) && !(dev->flag & RT_DEVICE_FLAG_DMA_RX))
         return -RT_EIO;
@@ -826,8 +831,9 @@ static rt_err_t rt_serial_open(struct rt_device *dev, rt_uint16_t oflag)
                 {
                     if (cfg_ret == -RT_EBUSY)
                     {
-                        /* DMA stop was not confirmed: retain FIFO ownership and flag for retryable close. */
-                        dev->open_flag |= RT_DEVICE_FLAG_DMA_RX;
+                        /* DMA stop was not confirmed: enter quarantine so close() can retry
+                         * stopping DMA while open()/control()/read() refuse to report success. */
+                        dev->open_flag = RT_DEVICE_FLAG_DMA_RX | RT_DEVICE_OFLAG_QUARANTINE;
                         return cfg_ret;
                     }
                     rt_free(rx_fifo);
@@ -940,9 +946,11 @@ static rt_err_t rt_serial_close(struct rt_device *dev)
         if (ctrl_ret != RT_EOK)
         {
             /* Keep DMA_RX flag and buffer ownership intact if DMA could not be stopped. */
+            dev->open_flag &= ~RT_DEVICE_OFLAG_OPEN;
+            dev->open_flag |= RT_DEVICE_OFLAG_QUARANTINE;
             return ctrl_ret;
         }
-        dev->open_flag &= ~RT_DEVICE_FLAG_DMA_RX;
+        dev->open_flag &= ~(RT_DEVICE_FLAG_DMA_RX | RT_DEVICE_OFLAG_QUARANTINE);
 
         if (serial->config.bufsz == 0)
         {
@@ -1019,6 +1027,10 @@ static rt_ssize_t rt_serial_read(struct rt_device *dev,
     if (size == 0) return 0;
 
     serial = (struct rt_serial_device *)dev;
+    if (dev->open_flag & RT_DEVICE_OFLAG_QUARANTINE)
+    {
+        return 0;
+    }
 
     if (dev->open_flag & RT_DEVICE_FLAG_INT_RX)
     {
@@ -1211,6 +1223,10 @@ static rt_err_t rt_serial_control(struct rt_device *dev,
             break;
 
         case RT_DEVICE_CTRL_CONFIG:
+            if (serial->parent.open_flag & RT_DEVICE_OFLAG_QUARANTINE)
+            {
+                return -RT_EBUSY;
+            }
             if (args)
             {
                 struct serial_configure *pconfig = (struct serial_configure *) args;

@@ -297,13 +297,15 @@ rt_err_t rt_device_close(rt_device_t dev)
     RT_ASSERT(dev != RT_NULL);
     RT_ASSERT(rt_object_get_type(&dev->parent) == RT_Object_Class_Device);
 
-    if (dev->ref_count == 0)
+    if (dev->ref_count == 0 && !(dev->open_flag & RT_DEVICE_OFLAG_QUARANTINE))
         return -RT_ERROR;
 
-    dev->ref_count--;
-
-    if (dev->ref_count != 0)
-        return RT_EOK;
+    if (dev->ref_count > 0)
+    {
+        dev->ref_count--;
+        if (dev->ref_count != 0)
+            return RT_EOK;
+    }
 
     /* call device_close interface */
     if (device_close != RT_NULL)
@@ -316,7 +318,7 @@ rt_err_t rt_device_close(rt_device_t dev)
     {
         dev->open_flag = RT_DEVICE_OFLAG_CLOSE;
     }
-    else
+    else if (!(dev->open_flag & RT_DEVICE_OFLAG_QUARANTINE))
     {
         /* Keep reference count and open_flag consistent so close can be retried safely. */
         dev->ref_count++;

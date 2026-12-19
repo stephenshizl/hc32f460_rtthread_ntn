@@ -99,6 +99,7 @@ struct hc32_uart
     volatile rt_uint32_t dma_rx_cursor_err;
     volatile rt_uint32_t dma_rx_op_fail;
     volatile rt_bool_t dma_rx_active;
+    volatile rt_bool_t dma_rx_quarantined;
     volatile rt_bool_t dma_rx_reset_pending;
     void (*ovf_cb)(void);
 #endif

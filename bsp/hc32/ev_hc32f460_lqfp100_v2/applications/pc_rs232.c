@@ -274,10 +274,18 @@ int pc_rs232_init(void)
     _last_activity_tick = rt_tick_get();
 
     /* 3. Open device (DMA2 CH0 RX when BSP_UART1_RX_USING_DMA is enabled, TX stays polling) */
-    if (rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG) != RT_EOK)
     {
-        LOG_E("Failed to open %s (flag=0x%x)", RS232_UART_NAME, (unsigned int)RS232_RX_OPEN_FLAG);
-        return -RT_ERROR;
+        rt_err_t open_ret = rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG);
+        if (open_ret != RT_EOK)
+        {
+            if (open_ret == -RT_EBUSY)
+            {
+                /* Device entered quarantine with FIFO retained; attempt confirmed stop cleanup. */
+                (void)rt_device_close(_serial_dev);
+            }
+            LOG_E("Failed to open %s (flag=0x%x, ret=%d)", RS232_UART_NAME, (unsigned int)RS232_RX_OPEN_FLAG, open_ret);
+            return open_ret;
+        }
     }
     hc32_uart_register_ovf_cb(RS232_UART_NAME, pc_rs232_on_dma_ovf);
 
@@ -406,6 +414,7 @@ static rt_err_t pc_rs232_set_baudrate_locked(rt_uint32_t baud_rate)
         /* Do not proceed to reopen fallback unless close confirmed DMA RX stopped safely. */
         if (rt_device_close(_serial_dev) != RT_EOK)
         {
+            s_reopen_needed = RT_TRUE;
             LOG_E("PC RS232 close failed during baudrate recovery (%u bps); keeping ownership", baud_rate);
             return -RT_EBUSY;
         }
@@ -419,7 +428,8 @@ static rt_err_t pc_rs232_set_baudrate_locked(rt_uint32_t baud_rate)
         hc32_uart_rx_diag_t chk;
         if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &chk) || !chk.dma_active)
         {
-            s_reopen_needed = (rt_device_close(_serial_dev) == RT_EOK) ? RT_TRUE : RT_FALSE;
+            (void)rt_device_close(_serial_dev);
+            s_reopen_needed = RT_TRUE;
             LOG_E("PC RS232 DMA RX not active after reopen at %u bps", baud_rate);
             return -RT_ERROR;
         }
@@ -431,6 +441,9 @@ static rt_err_t pc_rs232_set_baudrate_locked(rt_uint32_t baud_rate)
         LOG_W("PC RS232 recovered baudrate %u bps via DeInit cycle", baud_rate);
         return RT_EOK;
     }
+    /* Retry cleanup if reopen left the device quarantined with DMA stop unconfirmed. */
+    (void)rt_device_close(_serial_dev);
+    s_reopen_needed = RT_TRUE;
 
     LOG_E("Failed to update baudrate to %u bps", baud_rate);
     return -RT_ERROR;
