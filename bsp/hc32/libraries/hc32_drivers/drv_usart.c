@@ -488,14 +488,55 @@ static void hc32_uart_tx_irq_handler(struct hc32_uart *uart)
 
 static void hc32_uart_rxerr_irq_handler(struct hc32_uart *uart)
 {
+    rt_bool_t has_err = RT_FALSE;
+
     RT_ASSERT(RT_NULL != uart);
     RT_ASSERT(RT_NULL != uart->config->Instance);
 
-    if (SET == USART_GetStatus(uart->config->Instance, (USART_FLAG_OVERRUN | USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR)))
+    if (SET == USART_GetStatus(uart->config->Instance, USART_FLAG_FRAME_ERR))
+    {
+        uart->rx_err_fe++;
+        has_err = RT_TRUE;
+    }
+    if (SET == USART_GetStatus(uart->config->Instance, USART_FLAG_PARITY_ERR))
+    {
+        uart->rx_err_pe++;
+        has_err = RT_TRUE;
+    }
+    if (SET == USART_GetStatus(uart->config->Instance, USART_FLAG_OVERRUN))
+    {
+        uart->rx_err_ore++;
+        has_err = RT_TRUE;
+    }
+    if (has_err)
     {
         USART_ReadData(uart->config->Instance);
     }
     USART_ClearStatus(uart->config->Instance, (USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN));
+}
+
+rt_bool_t hc32_uart_get_rx_err_counts(const char *name, rt_uint32_t *fe,
+                                      rt_uint32_t *pe, rt_uint32_t *ore)
+{
+    rt_size_t i;
+
+    if (name == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    for (i = 0U; i < sizeof(uart_obj) / sizeof(uart_obj[0]); i++)
+    {
+        if (uart_obj[i].config != RT_NULL &&
+            uart_obj[i].config->name != RT_NULL &&
+            rt_strcmp(uart_obj[i].config->name, name) == 0)
+        {
+            if (fe != RT_NULL) *fe = uart_obj[i].rx_err_fe;
+            if (pe != RT_NULL) *pe = uart_obj[i].rx_err_pe;
+            if (ore != RT_NULL) *ore = uart_obj[i].rx_err_ore;
+            return RT_TRUE;
+        }
+    }
+    return RT_FALSE;
 }
 
 #ifdef RT_SERIAL_USING_DMA

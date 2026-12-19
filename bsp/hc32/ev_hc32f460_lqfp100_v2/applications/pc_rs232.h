@@ -68,6 +68,14 @@ rt_err_t pc_rs232_set_baudrate(rt_uint32_t baud_rate);
  * @brief Get current RS232 baudrate
  */
 rt_uint32_t pc_rs232_get_baudrate(void);
+typedef struct
+{
+    rt_uint32_t fe;
+    rt_uint32_t pe;
+    rt_uint32_t ore;
+    rt_uint32_t total;
+} pc_rs232_rx_err_counts_t;
+void pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out);
 rt_bool_t pc_rs232_is_idle(rt_uint32_t quiet_ms);
 rt_bool_t pc_rs232_wait_tx_complete(rt_uint32_t timeout_ms);
 void pc_rs232_flush_rx(void);

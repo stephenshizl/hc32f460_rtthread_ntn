@@ -227,6 +227,7 @@ static rt_tick_t s_probe_total_deadline;
 static rt_uint32_t s_probe_expected_seq;
 static rt_uint32_t s_probe_frames_ok;
 static rt_uint32_t s_probe_reverts;
+static rt_uint32_t s_probe_base_rx_err;
 static char s_probe_err[32] = "NONE";
 static volatile rt_bool_t s_probe_hw_busy = RT_FALSE;
 static volatile rt_bool_t s_probe_hw_cancel = RT_FALSE;
@@ -1138,13 +1139,24 @@ static rt_bool_t handle_status(const char *cmd, char *out, rt_size_t out_size)
     rt_uint32_t gnss_age_ms;
 
     rt_bool_t selftest = cmd_is_query(cmd, "AT+MCUSELFTEST");
-    if (!(selftest || cmd_is_query(cmd, "AT+MCUSTAT") || cmd_is_query(cmd, "AT+MCUQUEUE")))
+    rt_bool_t bt_leo = cmd_is_query(cmd, "AT+MCUBTLEO");
+    if (!(selftest || bt_leo || cmd_is_query(cmd, "AT+MCUSTAT") || cmd_is_query(cmd, "AT+MCUQUEUE")))
     {
         return RT_FALSE;
     }
     ntn_service_get_status(&ntn);
     store_forward_get_stats(&flash);
     param_get_snapshot(&cfg);
+    if (bt_leo)
+    {
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUBTLEO:{\"leo_state\":%u,\"leo_error\":%d,"
+                    "\"boot_gen\":%u,\"mode\":%u,\"registered\":%u}\r\nOK\r\n",
+                    (unsigned int)ntn.leo_state, (int)ntn.leo_error,
+                    (unsigned int)ntn.boot_gen, (unsigned int)cfg.work_mode,
+                    (unsigned int)ntn.reg_status);
+        return RT_TRUE;
+    }
     gnss_fixed = gnss_get_data(&gnss);
     gnss_age_ms = gnss.last_update_tick == 0U ? 0xFFFFFFFFUL :
         (rt_uint32_t)(((rt_uint64_t)(rt_tick_get() - gnss.last_update_tick) * 1000U) /
@@ -1740,6 +1752,8 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
         rt_uint32_t exp_seq;
         rt_uint32_t ok_frames;
         rt_uint32_t reverts;
+        rt_uint32_t base_rx_err;
+        pc_rs232_rx_err_counts_t rx_err;
         char err_copy[32];
 
         level = rt_hw_interrupt_disable();
@@ -1752,17 +1766,21 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
         exp_seq = s_probe_expected_seq;
         ok_frames = s_probe_frames_ok;
         reverts = s_probe_reverts;
+        base_rx_err = s_probe_base_rx_err;
         rt_strncpy(err_copy, s_probe_err, sizeof(err_copy) - 1U);
         err_copy[sizeof(err_copy) - 1U] = '\0';
         rt_hw_interrupt_enable(level);
         cur_baud = pc_rs232_get_baudrate();
+        pc_rs232_get_rx_err_counts(&rx_err);
         rt_snprintf(out, out_size,
                     "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"%s\",\"sid\":\"%s\","
                     "\"orig_eff\":%u,\"orig_saved\":%u,\"cur\":%u,\"target\":%u,"
                     "\"expected_seq\":%u,\"ok_frames\":%u,\"reverts\":%u,"
+                    "\"rx_fe\":%u,\"rx_pe\":%u,\"rx_ore\":%u,\"rx_err\":%u,\"base_rx_err\":%u,"
                     "\"err\":\"%s\"}\r\nOK\r\n",
                     probe_state_name(st), sid, orig_eff, orig_saved, cur_baud,
-                    target, exp_seq, ok_frames, reverts, err_copy);
+                    target, exp_seq, ok_frames, reverts,
+                    rx_err.fe, rx_err.pe, rx_err.ore, rx_err.total, base_rx_err, err_copy);
         return RT_TRUE;
     }
 
@@ -1994,6 +2012,8 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
         }
         {
             rt_tick_t now = rt_tick_get();
+            pc_rs232_rx_err_counts_t base_err;
+            pc_rs232_get_rx_err_counts(&base_err);
             s_probe_txn_seq++;
             rt_strncpy(s_probe_sid, sid, sizeof(s_probe_sid) - 1U);
             s_probe_sid[sizeof(s_probe_sid) - 1U] = '\0';
@@ -2005,6 +2025,7 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
             s_probe_idle_deadline = probe_cap_idle_deadline(now, idle_ms, s_probe_total_deadline);
             s_probe_expected_seq = 1U;
             s_probe_frames_ok = 0U;
+            s_probe_base_rx_err = base_err.total;
             rt_strncpy(s_probe_err, "NONE", sizeof(s_probe_err) - 1U);
 
             if (!is_enter || target_baud == orig_eff)
@@ -2156,11 +2177,20 @@ static rt_bool_t handle_link_chk(const char *cmd, char *out, rt_size_t out_size,
     }
 
     {
-        int n = rt_snprintf(out, out_size,
-                            "\r\n+MCULINKCHK:{\"sid\":\"%s\",\"seq\":%u,\"len\":%u,"
-                            "\"ul_ok\":true,\"rx_crc\":\"%08X\",\"inv\":\"",
-                            sid, seq, (unsigned int)dec_len, rx_crc);
-        rt_size_t pos = (n > 0) ? (rt_size_t)n : 0U;
+        pc_rs232_rx_err_counts_t rx_err;
+        rt_uint32_t rx_err_delta;
+        int n;
+        rt_size_t pos;
+
+        pc_rs232_get_rx_err_counts(&rx_err);
+        rx_err_delta = (rx_err.total >= s_probe_base_rx_err)
+                       ? (rx_err.total - s_probe_base_rx_err)
+                       : rx_err.total;
+        n = rt_snprintf(out, out_size,
+                        "\r\n+MCULINKCHK:{\"sid\":\"%s\",\"seq\":%u,\"len\":%u,"
+                        "\"ul_ok\":true,\"rx_crc\":\"%08X\",\"rx_err\":%u,\"inv\":\"",
+                        sid, seq, (unsigned int)dec_len, rx_crc, rx_err_delta);
+        pos = (n > 0) ? (rt_size_t)n : 0U;
         if (pos + dec_len * 2U + 16U <= out_size)
         {
             for (i = 0U; i < dec_len; i++)
@@ -2592,6 +2622,7 @@ static rt_bool_t cmd_is_diag_allowed(const char *cmd)
             cmd_is_query(cmd, "AT+SETWORKMODE") ||
             cmd_is_query(cmd, "AT+MCUCFG") ||
             cmd_is_query(cmd, "AT+MCUSTAT") ||
+            cmd_is_query(cmd, "AT+MCUBTLEO") ||
             cmd_is_query(cmd, "AT+MCUSELFTEST") ||
             cmd_is_query(cmd, "AT+MCUOTASTAT") ||
             cmd_is_query(cmd, "AT+MCUNTNUPG") ||
@@ -2706,7 +2737,7 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
 
         rt_snprintf(response, response_size,
                     "\r\n+MCUNTNUPG:{\"target\":\"ST1000\",\"supported\":%s,\"wire\":4,"
-                    "\"max_baud\":230400,\"deflate\":true,\"window\":2,"
+                    "\"max_baud\":256000,\"deflate\":true,\"window\":2,"
                     "\"storage_ready\":%s,\"cache_bytes\":%u,\"recovery\":%s}\r\nOK\r\n",
                     ntn_upgrade_available() ? "true" : "false",
                     capacity > 0U ? "true" : "false", (unsigned int)capacity,

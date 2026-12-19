@@ -724,7 +724,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame)
         if (length != 4U)
             return UPG_REQUEST;
         baud = get_u32(frame->payload, RT_FALSE);
-        if (baud != 115200U && baud != 230400U && baud != s_entry_baud)
+        if (!param_baud_is_valid(baud))
             return UPG_REQUEST;
         s_pending_baud = baud;
         return UPG_OK;
@@ -933,6 +933,10 @@ static void handle_frame(void)
                 s_baud_boosted = RT_FALSE;
                 s_baud_probe_pending = RT_FALSE;
             }
+        }
+        else
+        {
+            s_error = UPG_UART;
         }
         s_pending_baud = 0U;
     }

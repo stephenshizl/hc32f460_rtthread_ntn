@@ -83,6 +83,9 @@ struct hc32_uart
     rt_size_t dma_rx_remaining_cnt;
 #endif
     rt_uint16_t uart_dma_flag;
+    volatile rt_uint32_t rx_err_fe;
+    volatile rt_uint32_t rx_err_pe;
+    volatile rt_uint32_t rx_err_ore;
     struct rt_serial_device serial;
 };
 
@@ -98,6 +101,8 @@ struct hc32_uart
  * Global function prototypes (definition in C source)
  ******************************************************************************/
 int rt_hw_usart_init(void);
+rt_bool_t hc32_uart_get_rx_err_counts(const char *name, rt_uint32_t *fe,
+                                      rt_uint32_t *pe, rt_uint32_t *ore);
 
 #ifdef __cplusplus
 }

@@ -154,6 +154,20 @@ static rt_err_t pc_rs232_send_and_reconfig_guarded(const void *buf, rt_size_t le
         out_written, out_reconfigured, out_reconfig_attempted, out_reverted);
 }
 
+static rt_uint32_t stub_rx_fe = 0, stub_rx_pe = 0, stub_rx_ore = 0;
+typedef struct {
+    rt_uint32_t fe;
+    rt_uint32_t pe;
+    rt_uint32_t ore;
+    rt_uint32_t total;
+} pc_rs232_rx_err_counts_t;
+static void pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out) {
+    if (!out) return;
+    out->fe = stub_rx_fe;
+    out->pe = stub_rx_pe;
+    out->ore = stub_rx_ore;
+    out->total = stub_rx_fe + stub_rx_pe + stub_rx_ore;
+}
 static void app_telemetry_discard_maint_partial(void) { stub_discard_calls++; }
 static void ntn_at_line_discard_partial(void) {}
 static rt_uint32_t param_get_rs232_baud(void) { return stub_cfg.rs232_baud; }

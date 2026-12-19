@@ -12,6 +12,7 @@
 #include "param_manager.h"
 #include "ntn_upgrade.h"
 #include "board.h"
+#include "drv_usart.h"
 #include <stdlib.h>
 #include "task_wdt.h"
 
@@ -542,6 +543,23 @@ void pc_rs232_set_loopback(rt_bool_t enable)
 {
     _loopback_enabled = enable;
     LOG_I("PC RS232 loopback echo mode: %s", enable ? "ENABLED" : "DISABLED");
+}
+
+void pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out)
+{
+    rt_uint32_t fe = 0U;
+    rt_uint32_t pe = 0U;
+    rt_uint32_t ore = 0U;
+
+    if (out == RT_NULL)
+    {
+        return;
+    }
+    (void)hc32_uart_get_rx_err_counts(RS232_UART_NAME, &fe, &pe, &ore);
+    out->fe = fe;
+    out->pe = pe;
+    out->ore = ore;
+    out->total = fe + pe + ore;
 }
 
 /* ==================== FinSH / MSH Commands ==================== */
