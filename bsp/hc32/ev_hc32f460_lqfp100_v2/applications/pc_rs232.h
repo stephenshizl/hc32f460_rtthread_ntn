@@ -88,8 +88,11 @@ typedef struct
     rt_uint32_t epoch;
     rt_uint32_t total;
     rt_bool_t dma_active;
+    rt_bool_t dma_quarantined;
+    rt_bool_t rx_ready;
     rt_bool_t valid;
 } pc_rs232_rx_diag_t;
+rt_bool_t pc_rs232_is_rx_ready(void);
 rt_bool_t pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out);
 rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out);
 rt_bool_t pc_rs232_is_idle(rt_uint32_t quiet_ms);

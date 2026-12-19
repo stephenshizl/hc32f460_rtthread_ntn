@@ -692,6 +692,7 @@ rt_bool_t hc32_uart_get_rx_diag(const char *name, hc32_uart_rx_diag_t *out)
     out->published = uart->dma_rx_published;
     out->max_backlog = uart->dma_rx_max_backlog;
     out->dma_active = (uart->dma_rx_active && !uart->dma_rx_quarantined) ? RT_TRUE : RT_FALSE;
+    out->dma_quarantined = uart->dma_rx_quarantined;
 #else
     out->dma_ovf = 0U;
     out->dma_req_err = 0U;
@@ -701,6 +702,7 @@ rt_bool_t hc32_uart_get_rx_diag(const char *name, hc32_uart_rx_diag_t *out)
     out->published = 0U;
     out->max_backlog = 0U;
     out->dma_active = RT_FALSE;
+    out->dma_quarantined = RT_FALSE;
 #endif
     out->epoch = uart->rx_epoch;
     rt_hw_interrupt_enable(level);
@@ -857,8 +859,6 @@ static rt_err_t hc32_uart_dma_rx_stop_locked(struct hc32_uart *uart)
 {
     struct dma_config *uart_dma;
     int32_t ll_ret;
-    rt_uint32_t orig_dma_irq_en = 0U;
-    rt_uint32_t orig_rto_irq_en = 0U;
     rt_uint32_t req_flag, trn_flag;
     rt_bool_t req_err, trn_err;
 
@@ -871,25 +871,22 @@ static rt_err_t hc32_uart_dma_rx_stop_locked(struct hc32_uart *uart)
         return RT_EOK;
     }
     uart_dma = uart->config->dma_rx;
-    orig_dma_irq_en = NVIC_GetEnableIRQ(uart_dma->irq_config.irq_num);
+    /* Stop RX/RTO request sources and notifications before attempting channel disable. */
+    USART_FuncCmd(uart->config->Instance, (USART_RX | USART_INT_RX), DISABLE);
     if (uart->config->rx_timeout != RT_NULL && uart->config->rx_timeout->TMR0_Instance != RT_NULL)
     {
-        orig_rto_irq_en = NVIC_GetEnableIRQ(uart->config->rx_timeout->irq_config.irq_num);
+        USART_FuncCmd(uart->config->Instance, (USART_RX_TIMEOUT | USART_INT_RX_TIMEOUT), DISABLE);
         NVIC_DisableIRQ(uart->config->rx_timeout->irq_config.irq_num);
+        TMR0_Stop(uart->config->rx_timeout->TMR0_Instance, uart->config->rx_timeout->channel);
+        USART_ClearStatus(uart->config->Instance, USART_FLAG_RX_TIMEOUT);
+        NVIC_ClearPendingIRQ(uart->config->rx_timeout->irq_config.irq_num);
     }
     NVIC_DisableIRQ(uart_dma->irq_config.irq_num);
     ll_ret = hc32_dma_ch_cmd_serialized(uart_dma->Instance, uart_dma->channel, DISABLE);
     if (ll_ret != LL_OK || ((uart_dma->Instance->CHEN & (1UL << uart_dma->channel)) != 0UL))
     {
-        /* DMA could not be confirmed stopped: mark quarantined (not active) and retain buffer ownership. */
-        if (orig_dma_irq_en != 0U)
-        {
-            NVIC_EnableIRQ(uart_dma->irq_config.irq_num);
-        }
-        if (orig_rto_irq_en != 0U && uart->config->rx_timeout != RT_NULL && uart->config->rx_timeout->TMR0_Instance != RT_NULL)
-        {
-            NVIC_EnableIRQ(uart->config->rx_timeout->irq_config.irq_num);
-        }
+        /* DMA could not be confirmed stopped: keep RX/RTO requests and DMA IRQs disabled,
+         * mark quarantined (not active), and retain buffer ownership + fault counts. */
         uart->dma_rx_active = RT_FALSE;
         uart->dma_rx_hw_cnt_ok = RT_FALSE;
         uart->dma_rx_quarantined = RT_TRUE;
@@ -1176,8 +1173,14 @@ static void hc32_uart_dma_rx_publish(struct hc32_uart *uart, rt_bool_t from_tc)
     RT_ASSERT(RT_NULL != uart->config->dma_rx);
     serial = &uart->serial;
     rx_fifo = (struct rt_serial_rx_fifo *)serial->serial_rx;
-    if (rx_fifo == RT_NULL || !uart->dma_rx_active)
+    if (rx_fifo == RT_NULL || !uart->dma_rx_active || uart->dma_rx_quarantined)
     {
+        uart_dma = uart->config->dma_rx;
+        if (uart_dma != RT_NULL && uart_dma->Instance != RT_NULL)
+        {
+            DMA_ClearTransCompleteStatus(uart_dma->Instance,
+                                         DMA_TC_FLAG(uart_dma->channel) | DMA_BTC_FLAG(uart_dma->channel));
+        }
         return;
     }
 

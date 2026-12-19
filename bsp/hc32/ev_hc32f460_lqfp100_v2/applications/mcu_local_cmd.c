@@ -564,7 +564,16 @@ void mcu_local_cmd_complete_baud(rt_uint32_t baud, rt_bool_t port_ready,
     {
         cmd_error(out, out_size, 6U);
     }
+    else if (baud == pc_rs232_get_baudrate() && !pc_rs232_is_rx_ready())
+    {
+        /* Refuse to persist or report APPLIED when RX is closed/quarantined. */
+        cmd_error(out, out_size, 3U);
+    }
     else if (baud != pc_rs232_get_baudrate() && pc_rs232_set_baudrate(baud) != RT_EOK)
+    {
+        cmd_error(out, out_size, 3U);
+    }
+    else if (!pc_rs232_is_rx_ready())
     {
         cmd_error(out, out_size, 3U);
     }
@@ -1773,7 +1782,7 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
         err_copy[sizeof(err_copy) - 1U] = '\0';
         rt_hw_interrupt_enable(level);
         cur_baud = pc_rs232_get_baudrate();
-        diag_ok = pc_rs232_get_rx_diag(&rx_diag);
+        diag_ok = (pc_rs232_get_rx_diag(&rx_diag) && rx_diag.rx_ready) ? RT_TRUE : RT_FALSE;
         rt_snprintf(out, out_size,
                     "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"%s\",\"sid\":\"%s\","
                     "\"orig_eff\":%u,\"orig_saved\":%u,\"cur\":%u,\"target\":%u,"
@@ -2019,7 +2028,7 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
         {
             rt_tick_t now = rt_tick_get();
             pc_rs232_rx_diag_t base_diag;
-            if (!pc_rs232_get_rx_diag(&base_diag))
+            if (!pc_rs232_get_rx_diag(&base_diag) || !base_diag.rx_ready)
             {
                 rt_hw_interrupt_enable(level);
                 cmd_error(out, out_size, 3);
@@ -2194,7 +2203,7 @@ static rt_bool_t handle_link_chk(const char *cmd, char *out, rt_size_t out_size,
         int n;
         rt_size_t pos;
 
-        diag_ok = pc_rs232_get_rx_diag(&rx_diag);
+        diag_ok = (pc_rs232_get_rx_diag(&rx_diag) && rx_diag.rx_ready) ? RT_TRUE : RT_FALSE;
         rx_err_delta = (!diag_ok) ? 1U :
                        ((rx_diag.total >= s_probe_base_rx_err)
                         ? (rx_diag.total - s_probe_base_rx_err)

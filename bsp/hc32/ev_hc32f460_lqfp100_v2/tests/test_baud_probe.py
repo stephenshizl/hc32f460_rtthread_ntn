@@ -175,6 +175,8 @@ typedef struct {
     rt_uint32_t epoch;
     rt_uint32_t total;
     rt_bool_t dma_active;
+    rt_bool_t dma_quarantined;
+    rt_bool_t rx_ready;
     rt_bool_t valid;
 } pc_rs232_rx_diag_t;
 static rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out) {
@@ -187,6 +189,9 @@ static rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out) {
     out->dma_err = stub_dma_err;
     out->epoch = stub_rx_epoch;
     out->total = stub_rx_fe + stub_rx_pe + stub_rx_ore + stub_dma_ovf + stub_dma_err;
+    out->dma_active = RT_TRUE;
+    out->dma_quarantined = RT_FALSE;
+    out->rx_ready = RT_TRUE;
     out->valid = RT_TRUE;
     return RT_TRUE;
 }
@@ -575,6 +580,7 @@ def main():
     real_hw_glue = "\n".join([
         "#define RT_DEVICE_CTRL_CONFIG 1",
         "#define RT_DEVICE_OFLAG_RDWR 2",
+        "#define RT_DEVICE_OFLAG_OPEN 0x008",
         "#define RT_DEVICE_OFLAG_QUARANTINE 0x1000",
         "#define RT_DEVICE_FLAG_INT_RX 4",
         "#define DATA_BITS_8 8",
@@ -596,10 +602,10 @@ def main():
         "struct serial_configure { unsigned baud_rate, data_bits, stop_bits, parity, bufsz; };",
         "struct dev;",
         "struct ops { int (*configure)(struct dev *, struct serial_configure *); };",
-        "struct dev { struct { int ref_count; unsigned short open_flag; } parent; struct serial_configure config; struct ops *ops; };",
+        "struct dev { struct { int ref_count; unsigned short open_flag; } parent; unsigned short open_flag; struct serial_configure config; struct ops *ops; };",
         "static int hw_configure(struct dev *s, struct serial_configure *c) { (void)s; return (c->baud_rate == 256000U && hw_inject_mode == 1) ? -RT_ERROR : 0; }",
         "static struct ops hw_driver = { hw_configure };",
-        "static struct dev hw_dev = { {1, 0}, {19200U, 8, 1, 0, 0}, &hw_driver }, *_serial_dev = &hw_dev;",
+        "static struct dev hw_dev = { {1, 0}, 0, {19200U, 8, 1, 0, 0}, &hw_driver }, *_serial_dev = &hw_dev;",
         "static int rt_device_control(struct dev *serial, int cmd, void *args) {",
         "    int ret = 0;",
         "    switch (cmd) {",

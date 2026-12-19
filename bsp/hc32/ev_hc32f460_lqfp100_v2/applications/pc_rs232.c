@@ -260,30 +260,61 @@ int pc_rs232_init(void)
         return -RT_ERROR;
     }
 
-    /* 2. Apply the validated schema-3 saved baudrate, otherwise safe default. */
+    /* 2. Apply the validated schema-3 saved baudrate, otherwise safe default.
+     * Keep _current_baud = 0 until open() confirms RX is genuinely active. */
+    _current_baud = 0U;
     cfg.baud_rate = param_get_rs232_baud();
     cfg.data_bits = DATA_BITS_8;
     cfg.stop_bits = STOP_BITS_1;
     cfg.parity    = PARITY_NONE;
-    if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) != RT_EOK)
-    {
-        LOG_E("Failed to configure %s parameters", RS232_UART_NAME);
-        return -RT_ERROR;
-    }
-    _current_baud = cfg.baud_rate;
     _last_activity_tick = rt_tick_get();
 
-    /* 3. Open device (DMA2 CH0 RX when BSP_UART1_RX_USING_DMA is enabled, TX stays polling) */
+    /* 3. Config + open with bounded quarantine cleanup retry in the same init call. */
     {
-        rt_err_t open_ret = rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG);
-        if (open_ret != RT_EOK)
+        rt_err_t open_ret = -RT_ERROR;
+        rt_uint32_t attempt;
+        for (attempt = 0U; attempt < 2U; attempt++)
         {
+            rt_err_t cfg_ret = rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg);
+            if (cfg_ret != RT_EOK)
+            {
+                if (cfg_ret == -RT_EBUSY && attempt == 0U && rt_device_close(_serial_dev) == RT_EOK)
+                {
+                    continue;
+                }
+                LOG_E("Failed to configure %s parameters (ret=%d)", RS232_UART_NAME, cfg_ret);
+                return cfg_ret;
+            }
+            open_ret = rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG);
+            if (open_ret == RT_EOK)
+            {
+#ifdef BSP_UART1_RX_USING_DMA
+                hc32_uart_rx_diag_t chk;
+                if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &chk) || !chk.dma_active || chk.dma_quarantined)
+                {
+                    open_ret = -RT_ERROR;
+                    if (rt_device_close(_serial_dev) == RT_EOK && attempt == 0U)
+                    {
+                        continue;
+                    }
+                    LOG_E("PC RS232 DMA RX not active after open");
+                    return open_ret;
+                }
+#endif
+                break;
+            }
             if (open_ret == -RT_EBUSY)
             {
-                /* Device entered quarantine with FIFO retained; attempt confirmed stop cleanup. */
-                (void)rt_device_close(_serial_dev);
+                if (rt_device_close(_serial_dev) == RT_EOK && attempt == 0U)
+                {
+                    continue;
+                }
             }
             LOG_E("Failed to open %s (flag=0x%x, ret=%d)", RS232_UART_NAME, (unsigned int)RS232_RX_OPEN_FLAG, open_ret);
+            return open_ret;
+        }
+        if (open_ret != RT_EOK)
+        {
             return open_ret;
         }
     }
@@ -311,6 +342,7 @@ int pc_rs232_init(void)
     }
     rt_thread_startup(_rx_thread);
 
+    _current_baud = cfg.baud_rate;
     _inited = RT_TRUE;
     LOG_I("PC RS232 ready: %u/8N1, driver chunk idle: %dms",
           _current_baud, RS232_IDLE_TIMEOUT_MS);
@@ -392,24 +424,30 @@ static rt_err_t pc_rs232_set_baudrate_locked(rt_uint32_t baud_rate)
     cfg.stop_bits = STOP_BITS_1;
     cfg.parity    = PARITY_NONE;
 
-    /* Only use in-place reconfigure while the serial device remains open.
-     * Once closed for recovery, RT-Thread V1 CTRL_CONFIG returns EOK in software
-     * without touching hardware, so recovery MUST run close->config->open->rx_ind. */
+    /* Only use in-place reconfigure while the serial device remains open and healthy.
+     * Once quarantined or closed for recovery, complete cleanup -> config -> open -> rx_ready
+     * within this single call so the first recoverable request succeeds immediately. */
     if (!s_reopen_needed)
     {
         if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) == RT_EOK)
         {
 #ifdef BSP_UART1_RX_USING_DMA
             hc32_uart_rx_diag_t chk;
-            if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &chk) || !chk.dma_active)
+            if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &chk) || !chk.dma_active || chk.dma_quarantined)
             {
-                LOG_E("PC RS232 DMA RX not active after reconfigure to %u bps", baud_rate);
-                return -RT_ERROR;
+                LOG_E("PC RS232 DMA RX not active after reconfigure to %u bps; falling back to reopen", baud_rate);
             }
-#endif
+            else
+            {
+                _current_baud = baud_rate;
+                LOG_I("PC RS232 baudrate updated to: %u bps", baud_rate);
+                return RT_EOK;
+            }
+#else
             _current_baud = baud_rate;
             LOG_I("PC RS232 baudrate updated to: %u bps", baud_rate);
             return RT_EOK;
+#endif
         }
         /* Do not proceed to reopen fallback unless close confirmed DMA RX stopped safely. */
         if (rt_device_close(_serial_dev) != RT_EOK)
@@ -420,33 +458,49 @@ static rt_err_t pc_rs232_set_baudrate_locked(rt_uint32_t baud_rate)
         }
         s_reopen_needed = RT_TRUE;
     }
-
-    if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) == RT_EOK &&
-        rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG) == RT_EOK)
+    else if ((_serial_dev->open_flag & (RT_DEVICE_OFLAG_QUARANTINE | RT_DEVICE_OFLAG_OPEN)) != 0U)
     {
+        /* Prior failure left device quarantined or open: confirm stop/cleanup BEFORE config/open. */
+        if (rt_device_close(_serial_dev) != RT_EOK)
+        {
+            LOG_E("PC RS232 quarantine cleanup failed before reopen (%u bps)", baud_rate);
+            return -RT_EBUSY;
+        }
+    }
+
+    {
+        rt_err_t cfg_ret = rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg);
+        rt_err_t open_ret = (cfg_ret == RT_EOK)
+                            ? rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG)
+                            : cfg_ret;
+        if (open_ret == RT_EOK)
+        {
 #ifdef BSP_UART1_RX_USING_DMA
-        hc32_uart_rx_diag_t chk;
-        if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &chk) || !chk.dma_active)
+            hc32_uart_rx_diag_t chk;
+            if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &chk) || !chk.dma_active || chk.dma_quarantined)
+            {
+                (void)rt_device_close(_serial_dev);
+                s_reopen_needed = RT_TRUE;
+                LOG_E("PC RS232 DMA RX not active after reopen at %u bps", baud_rate);
+                return -RT_ERROR;
+            }
+#endif
+            hc32_uart_register_ovf_cb(RS232_UART_NAME, pc_rs232_on_dma_ovf);
+            rt_device_set_rx_indicate(_serial_dev, rs232_rx_ind);
+            s_reopen_needed = RT_FALSE;
+            _current_baud = baud_rate;
+            LOG_W("PC RS232 recovered baudrate %u bps via DeInit cycle", baud_rate);
+            return RT_EOK;
+        }
+        /* Retry cleanup if reopen left the device quarantined with DMA stop unconfirmed. */
+        if (open_ret == -RT_EBUSY)
         {
             (void)rt_device_close(_serial_dev);
-            s_reopen_needed = RT_TRUE;
-            LOG_E("PC RS232 DMA RX not active after reopen at %u bps", baud_rate);
-            return -RT_ERROR;
         }
-#endif
-        hc32_uart_register_ovf_cb(RS232_UART_NAME, pc_rs232_on_dma_ovf);
-        rt_device_set_rx_indicate(_serial_dev, rs232_rx_ind);
-        s_reopen_needed = RT_FALSE;
-        _current_baud = baud_rate;
-        LOG_W("PC RS232 recovered baudrate %u bps via DeInit cycle", baud_rate);
-        return RT_EOK;
+        s_reopen_needed = RT_TRUE;
+        LOG_E("Failed to update baudrate to %u bps (ret=%d)", baud_rate, open_ret);
+        return (open_ret == -RT_EBUSY) ? -RT_EBUSY : -RT_ERROR;
     }
-    /* Retry cleanup if reopen left the device quarantined with DMA stop unconfirmed. */
-    (void)rt_device_close(_serial_dev);
-    s_reopen_needed = RT_TRUE;
-
-    LOG_E("Failed to update baudrate to %u bps", baud_rate);
-    return -RT_ERROR;
 }
 
 /**
@@ -668,6 +722,30 @@ void pc_rs232_set_loopback(rt_bool_t enable)
     LOG_I("PC RS232 loopback echo mode: %s", enable ? "ENABLED" : "DISABLED");
 }
 
+rt_bool_t pc_rs232_is_rx_ready(void)
+{
+    if (!_inited || _serial_dev == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    if (!(_serial_dev->open_flag & RT_DEVICE_OFLAG_OPEN) ||
+        (_serial_dev->open_flag & RT_DEVICE_OFLAG_QUARANTINE))
+    {
+        return RT_FALSE;
+    }
+#ifdef BSP_UART1_RX_USING_DMA
+    {
+        hc32_uart_rx_diag_t raw;
+        if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &raw) ||
+            !raw.dma_active || raw.dma_quarantined)
+        {
+            return RT_FALSE;
+        }
+    }
+#endif
+    return RT_TRUE;
+}
+
 rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out)
 {
     hc32_uart_rx_diag_t raw;
@@ -692,6 +770,8 @@ rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out)
     out->max_backlog = raw.max_backlog;
     out->epoch = raw.epoch;
     out->dma_active = raw.dma_active;
+    out->dma_quarantined = raw.dma_quarantined;
+    out->rx_ready = pc_rs232_is_rx_ready();
     out->total = out->fe + out->pe + out->ore + out->dma_ovf + out->dma_err;
     out->valid = RT_TRUE;
     return RT_TRUE;

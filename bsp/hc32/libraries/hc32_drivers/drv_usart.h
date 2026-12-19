@@ -125,6 +125,7 @@ typedef struct
     rt_uint32_t max_backlog;
     rt_uint32_t epoch;
     rt_bool_t dma_active;
+    rt_bool_t dma_quarantined;
 } hc32_uart_rx_diag_t;
 
 /*******************************************************************************
