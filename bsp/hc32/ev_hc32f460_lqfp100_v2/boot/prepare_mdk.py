@@ -87,6 +87,10 @@ def workspace():
 def app_project():
     vector = layout_int("NTN_OTA_PRIMARY") + layout_int("NTN_OTA_HEADER_SIZE")
     tree, target = project("app", vector, layout_int("NTN_OTA_APP_MAX"))
+    compiler = target.find("TargetOption/TargetArmAds/Cads/VariousControls")
+    defines = compiler.find("Define")
+    if "BSP_UART1_RX_USING_DMA" not in (defines.text or ""):
+        defines.text = (defines.text or "") + ", BSP_UART1_RX_USING_DMA"
     for group in target.findall("Groups/Group"):
         files = group.find("Files")
         for item in files.findall("File"):
