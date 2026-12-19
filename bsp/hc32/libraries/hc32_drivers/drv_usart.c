@@ -1045,12 +1045,26 @@ static rt_err_t hc32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag
         /* Initialization uart rx timeout for short-packet DMA publication */
         hc32_uart_rx_timeout(serial);
 
+        /* Drain any stale RDR byte and clear error flags before arming DMA so RXNE starts
+         * low; otherwise an active line during boot/reopen can leave RXNE=1 and prevent
+         * the edge-triggered AOS/DMA2 request from ever firing. */
+        USART_ClearStatus(uart->config->Instance,
+                          USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN);
+        for (i = 0U; i < 4U && USART_GetStatus(uart->config->Instance, USART_FLAG_RX_FULL) == SET; i++)
+        {
+            (void)USART_ReadData(uart->config->Instance);
+        }
         NVIC_ClearPendingIRQ(uart_dma->irq_config.irq_num);
         NVIC_EnableIRQ(uart_dma->irq_config.irq_num);
         DMA_Cmd(uart_dma->Instance, ENABLE);
         AOS_SetTriggerEventSrc(uart_dma->trigger_select, uart_dma->trigger_event);
         if (hc32_dma_ch_cmd_serialized(uart_dma->Instance, uart_dma->channel, ENABLE) != LL_OK)
         {
+            int32_t dis_ret;
+            rt_bool_t ch_stopped;
+
+            /* Stop USART DMA request source and notifications before attempting channel disable. */
+            USART_FuncCmd(uart->config->Instance, USART_INT_RX, DISABLE);
             NVIC_DisableIRQ(uart_dma->irq_config.irq_num);
             if (uart->config->rx_timeout != RT_NULL && uart->config->rx_timeout->TMR0_Instance != RT_NULL)
             {
@@ -1066,10 +1080,17 @@ static rt_err_t hc32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag
                 WRITE_REG16(CM_TMRA_1->CNTER, 0U);
             }
 #endif
-            (void)hc32_dma_ch_cmd_serialized(uart_dma->Instance, uart_dma->channel, DISABLE);
+            dis_ret = hc32_dma_ch_cmd_serialized(uart_dma->Instance, uart_dma->channel, DISABLE);
+            ch_stopped = ((uart_dma->Instance->CHEN & (1UL << uart_dma->channel)) == 0UL) ? RT_TRUE : RT_FALSE;
+            uart->dma_rx_op_fail++;
+            if (dis_ret != LL_OK || !ch_stopped)
+            {
+                /* Channel could not be confirmed stopped: keep active flag so upper layer MUST retain FIFO. */
+                uart->dma_rx_active = RT_TRUE;
+                return -RT_EBUSY;
+            }
             uart->dma_rx_hw_cnt_ok = RT_FALSE;
             uart->dma_rx_active = RT_FALSE;
-            uart->dma_rx_op_fail++;
             return -RT_ERROR;
         }
         uart->dma_rx_active = RT_TRUE;

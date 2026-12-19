@@ -821,11 +821,18 @@ static rt_err_t rt_serial_open(struct rt_device *dev, rt_uint16_t oflag)
                 rx_fifo->is_full = RT_FALSE;
                 serial->serial_rx = rx_fifo;
                 /* configure fifo address and length to low level device */
-                if (serial->ops->control(serial, RT_DEVICE_CTRL_CONFIG, (void *) RT_DEVICE_FLAG_DMA_RX) != RT_EOK)
+                rt_err_t cfg_ret = serial->ops->control(serial, RT_DEVICE_CTRL_CONFIG, (void *) RT_DEVICE_FLAG_DMA_RX);
+                if (cfg_ret != RT_EOK)
                 {
+                    if (cfg_ret == -RT_EBUSY)
+                    {
+                        /* DMA stop was not confirmed: retain FIFO ownership and flag for retryable close. */
+                        dev->open_flag |= RT_DEVICE_FLAG_DMA_RX;
+                        return cfg_ret;
+                    }
                     rt_free(rx_fifo);
                     serial->serial_rx = RT_NULL;
-                    return -RT_ERROR;
+                    return cfg_ret;
                 }
             }
             dev->open_flag |= RT_DEVICE_FLAG_DMA_RX;

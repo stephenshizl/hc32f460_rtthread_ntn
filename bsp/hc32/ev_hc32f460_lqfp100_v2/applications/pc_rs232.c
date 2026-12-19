@@ -45,7 +45,25 @@ static volatile rt_uint32_t   _stat_rx_frames   = 0;
 static volatile rt_uint32_t   _stat_rx_bytes    = 0;
 static volatile rt_uint32_t   _stat_tx_frames   = 0;
 static volatile rt_uint32_t   _stat_tx_bytes    = 0;
+static volatile rt_uint32_t   _stat_max_tx_ms   = 0;
+static volatile rt_uint32_t   _stat_max_hb_ms   = 0;
+static volatile rt_tick_t     _last_hb_tick     = 0;
 static volatile rt_tick_t     _last_activity_tick;
+
+static void rs232_heartbeat(void)
+{
+    rt_tick_t now = rt_tick_get();
+    if (_last_hb_tick != 0U)
+    {
+        rt_uint32_t gap_ms = (rt_uint32_t)(((rt_uint64_t)(now - _last_hb_tick) * 1000U) / RT_TICK_PER_SECOND);
+        if (gap_ms > _stat_max_hb_ms)
+        {
+            _stat_max_hb_ms = gap_ms;
+        }
+    }
+    _last_hb_tick = now;
+    task_wdt_heartbeat_by_name("rs232");
+}
 
 static void rs232_dispatch_chunk(rt_size_t frame_len)
 {
@@ -59,7 +77,13 @@ static void rs232_dispatch_chunk(rt_size_t frame_len)
     _last_activity_tick = rt_tick_get();
     if (_loopback_enabled)
     {
+        rt_tick_t tx_t0 = rt_tick_get();
         pc_rs232_send(_rx_frame_buf, frame_len);
+        rt_uint32_t tx_ms = (rt_uint32_t)(((rt_uint64_t)(rt_tick_get() - tx_t0) * 1000U) / RT_TICK_PER_SECOND);
+        if (tx_ms > _stat_max_tx_ms)
+        {
+            _stat_max_tx_ms = tx_ms;
+        }
     }
     if (_rx_handler != RT_NULL)
     {
@@ -93,43 +117,68 @@ static void rs232_rx_thread_entry(void *parameter)
         /* Block until the first byte of a new frame arrives or 5s heartbeat timeout */
         if (rt_sem_take(&_sem_rx, rt_tick_from_millisecond(5000)) != RT_EOK)
         {
-            task_wdt_heartbeat_by_name("rs232");
+            rs232_heartbeat();
             continue;
         }
-        task_wdt_heartbeat_by_name("rs232");
+        rs232_heartbeat();
 
-        if (_rx_flush_gen != last_flush_gen)
+        /* Single atomic generation snapshot drives comparison, reset, and read baseline. */
+        rt_uint32_t flush_gen = _rx_flush_gen;
+        if (flush_gen != last_flush_gen)
         {
-            last_flush_gen = _rx_flush_gen;
+            last_flush_gen = flush_gen;
             ntn_upgrade_pc_reset_rx();
         }
 
         rt_size_t frame_len = 0;
-        rt_uint32_t flush_gen = _rx_flush_gen;
+        rt_uint32_t batch_chunks = 0U;
 
         while (1)
         {
             rt_size_t n;
-            /* Drain all currently available bytes from serial ringbuffer in bulk */
+            /* Drain available bytes in bounded batches so sustained overload never starves WDT/peers. */
             while ((n = rt_device_read(_serial_dev, 0,
                                        &_rx_frame_buf[frame_len],
                                        sizeof(_rx_frame_buf) - frame_len)) > 0U)
             {
-                if (_rx_flush_gen != flush_gen)
+                rt_uint32_t cur_gen = _rx_flush_gen;
+                if (cur_gen != flush_gen)
                 {
                     frame_len = 0U;
-                    flush_gen = _rx_flush_gen;
-                    last_flush_gen = flush_gen;
+                    flush_gen = cur_gen;
+                    last_flush_gen = cur_gen;
                     ntn_upgrade_pc_reset_rx();
                     continue;
                 }
                 frame_len += n;
                 if (frame_len == sizeof(_rx_frame_buf))
                 {
-                    /* Deliver a full chunk and continue; upper layers assemble across callbacks. */
+                    if (_rx_flush_gen != flush_gen)
+                    {
+                        frame_len = 0U;
+                        flush_gen = _rx_flush_gen;
+                        last_flush_gen = flush_gen;
+                        ntn_upgrade_pc_reset_rx();
+                        continue;
+                    }
                     rs232_dispatch_chunk(frame_len);
                     frame_len = 0U;
+                    rs232_heartbeat();
+                    if (++batch_chunks >= 4U)
+                    {
+                        break;
+                    }
                 }
+            }
+
+            if (batch_chunks >= 4U)
+            {
+                /* Sleep 5 ms so lower-priority peers (ble/ntn/gnss/raw_tx/ntnupg/idle)
+                 * and their task_wdt heartbeats always run under sustained RS232 overload.
+                 * At 256000 bps, 5 ms = ~128 B (~3% of the 4096 B DMA2 ring). */
+                rt_sem_release(&_sem_rx);
+                rt_thread_mdelay(5U);
+                break;
             }
 
             /* Length-prefixed binary NUPG frames do not use 20 ms idle framing. */
@@ -144,24 +193,31 @@ static void rs232_rx_thread_entry(void *parameter)
                 /* Idle timeout expired! Inter-character gap reached -> Frame complete! */
                 break;
             }
-            if (_rx_flush_gen != flush_gen)
             {
-                frame_len = 0U;
-                flush_gen = _rx_flush_gen;
-                last_flush_gen = flush_gen;
-                ntn_upgrade_pc_reset_rx();
+                rt_uint32_t cur_gen = _rx_flush_gen;
+                if (cur_gen != flush_gen)
+                {
+                    frame_len = 0U;
+                    flush_gen = cur_gen;
+                    last_flush_gen = cur_gen;
+                    ntn_upgrade_pc_reset_rx();
+                }
             }
         }
 
-        if (_rx_flush_gen != flush_gen)
         {
-            frame_len = 0U;
-            last_flush_gen = _rx_flush_gen;
-            ntn_upgrade_pc_reset_rx();
+            rt_uint32_t cur_gen = _rx_flush_gen;
+            if (cur_gen != flush_gen)
+            {
+                frame_len = 0U;
+                last_flush_gen = cur_gen;
+                ntn_upgrade_pc_reset_rx();
+            }
         }
         if (frame_len > 0)
         {
             rs232_dispatch_chunk(frame_len);
+            rs232_heartbeat();
         }
     }
 }
