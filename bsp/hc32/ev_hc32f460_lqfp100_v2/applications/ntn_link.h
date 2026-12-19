@@ -9,7 +9,12 @@
 #define NTNL_INFO 16U
 #define NTNL_SET_NAME 17U
 #define NTNL_INFO_EXT 18U
+#define NTNL_BRIDGE_SYNC 19U
 #define NTNL_REPLY 144U
+#define NTNL_BRIDGE_ACK 147U
+#define NTNL_BRIDGE_SYNC_LEN 8U
+#define NTNL_ACK_FLAG_REQUEST_SYNC 0x01U
+#define NTNL_ACK_FLAG_SYNC_OK 0x02U
 #define NTNL_MAX_PAYLOAD 128U
 #define NTNL_RAW_MAX (NTNL_MAX_PAYLOAD + 8U)
 #define NTNL_WIRE_MAX (NTNL_RAW_MAX * 2U + 2U)
@@ -74,5 +79,38 @@ static __inline void ntnl_feed(ntnl_decoder *d, const unsigned char *p, unsigned
         if (d->used>=NTNL_RAW_MAX) {d->discard=1;continue;}
         d->raw[d->used++]=ch;
     }
+}
+static __inline unsigned ntnl_encode_bridge_sync_payload(
+        unsigned char flags, unsigned long boot_id,
+        unsigned short conn_seq, unsigned char ch_tag,
+        unsigned char out[NTNL_BRIDGE_SYNC_LEN]) {
+    out[0] = flags;
+    out[1] = (unsigned char)((boot_id >> 24) & 0xFFU);
+    out[2] = (unsigned char)((boot_id >> 16) & 0xFFU);
+    out[3] = (unsigned char)((boot_id >> 8) & 0xFFU);
+    out[4] = (unsigned char)(boot_id & 0xFFU);
+    out[5] = (unsigned char)((conn_seq >> 8) & 0xFFU);
+    out[6] = (unsigned char)(conn_seq & 0xFFU);
+    out[7] = ch_tag;
+    return NTNL_BRIDGE_SYNC_LEN;
+}
+static __inline int ntnl_decode_bridge_sync_payload(
+        const unsigned char *in, unsigned short len,
+        unsigned char *flags, unsigned long *boot_id,
+        unsigned short *conn_seq, unsigned char *ch_tag) {
+    if (!in || len != NTNL_BRIDGE_SYNC_LEN) return 0;
+    if (flags) *flags = in[0];
+    if (boot_id) {
+        *boot_id = ((unsigned long)in[1] << 24) |
+                   ((unsigned long)in[2] << 16) |
+                   ((unsigned long)in[3] << 8) |
+                   ((unsigned long)in[4]);
+    }
+    if (conn_seq) {
+        *conn_seq = (unsigned short)(((unsigned short)in[5] << 8) |
+                                     (unsigned short)in[6]);
+    }
+    if (ch_tag) *ch_tag = in[7];
+    return 1;
 }
 #endif

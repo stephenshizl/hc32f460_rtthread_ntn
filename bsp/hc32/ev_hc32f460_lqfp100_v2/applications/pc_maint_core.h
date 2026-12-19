@@ -13,6 +13,7 @@
 #define PC_MAINT_PLUS_GAP_MS 100U
 #define PC_MAINT_CONFIRM_MS 3000U
 #define PC_MAINT_IDLE_MS 60000U
+#define PC_MAINT_EXIT_LF_WAIT_MS 50U
 
 typedef enum {
     PC_MAINT_RAW = 0,
@@ -39,6 +40,7 @@ typedef struct {
     uint32_t last_byte_ms;
     uint32_t stage_ms;
     uint32_t session_activity_ms;
+    uint32_t exit_cr_ms;
     uint8_t candidate[PC_MAINT_COMMAND_MAX];
     size_t length;
     uint8_t ever_received;
@@ -59,5 +61,7 @@ void pc_maint_reset(pc_maint_ctx_t *ctx, const pc_maint_callbacks_t *cb,
 void pc_maint_discard_partial(pc_maint_ctx_t *ctx, uint32_t now_ms);
 void pc_maint_touch_session(pc_maint_ctx_t *ctx, uint32_t now_ms);
 int pc_maint_active(const pc_maint_ctx_t *ctx);
+int pc_maint_has_escape_candidate(const pc_maint_ctx_t *ctx);
+int pc_maint_exit_lf_pending(const pc_maint_ctx_t *ctx);
 
 #endif

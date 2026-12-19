@@ -62,6 +62,20 @@ int pc_maint_active(const pc_maint_ctx_t *ctx)
     return ctx->state == PC_MAINT_SESSION || ctx->state == PC_MAINT_DRAIN;
 }
 
+int pc_maint_has_escape_candidate(const pc_maint_ctx_t *ctx)
+{
+    if (ctx == NULL)
+    {
+        return 0;
+    }
+    return ctx->state >= PC_MAINT_PLUS1 && ctx->state <= PC_MAINT_CONFIRM;
+}
+
+int pc_maint_exit_lf_pending(const pc_maint_ctx_t *ctx)
+{
+    return (ctx != NULL && ctx->skip_next_lf != 0U) ? 1 : 0;
+}
+
 void pc_maint_poll(pc_maint_ctx_t *ctx, uint32_t now_ms, int enabled,
                    const pc_maint_callbacks_t *cb)
 {
@@ -91,6 +105,12 @@ void pc_maint_poll(pc_maint_ctx_t *ctx, uint32_t now_ms, int enabled,
         /* Never replay a partial maintenance command as telemetry. */
         ctx->state = PC_MAINT_RAW;
         ctx->length = 0U;
+    }
+    if (ctx->skip_next_lf && ctx->state == PC_MAINT_RAW &&
+        (uint32_t)(now_ms - ctx->exit_cr_ms) >= PC_MAINT_EXIT_LF_WAIT_MS)
+    {
+        /* Bounded CR-only exit LF absorption window expired; treat any later LF as RAW. */
+        ctx->skip_next_lf = 0U;
     }
 }
 
@@ -223,6 +243,7 @@ void pc_maint_input(pc_maint_ctx_t *ctx, const uint8_t *bytes, size_t len,
                                 cb->command(cb->user, ctx->candidate, cmd_len);
                             ctx->length = 0U;
                             ctx->skip_next_lf = 1U;
+                            ctx->exit_cr_ms = now_ms;
                             if (exit && (ctx->can_exit == NULL || ctx->can_exit(ctx->can_exit_user)))
                                 ctx->state = PC_MAINT_RAW;
                         }
