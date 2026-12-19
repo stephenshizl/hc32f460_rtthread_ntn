@@ -46,15 +46,6 @@ extern "C" {
 #define I2C1_TX_DMA_IRQn        BSP_DMA1_CH0_IRQ_NUM
 #define I2C1_TX_DMA_INT_PRIO    BSP_DMA1_CH0_IRQ_PRIO
 #define I2C1_TX_DMA_INT_SRC     INT_SRC_DMA1_TC0
-#elif defined(BSP_UART1_RX_USING_DMA) && !defined(UART1_RX_DMA_INSTANCE)
-#define UART1_RX_DMA_INSTANCE    CM_DMA1
-#define UART1_RX_DMA_CHANNEL     DMA_CH0
-#define UART1_RX_DMA_CLOCK       (PWC_FCG0_DMA1 | PWC_FCG0_AOS)
-#define UART1_RX_DMA_TRIG_SELECT AOS_DMA1_0
-#define UART1_RX_DMA_TRANS_FLAG  DMA_FLAG_TC_CH0
-#define UART1_RX_DMA_IRQn        BSP_DMA1_CH0_IRQ_NUM
-#define UART1_RX_DMA_INT_PRIO    BSP_DMA1_CH0_IRQ_PRIO
-#define UART1_RX_DMA_INT_SRC     INT_SRC_DMA1_TC0
 #endif
 
 /* DMA1 ch1 */
@@ -184,7 +175,29 @@ extern "C" {
 #endif
 
 /* DMA2 ch0 */
-#if defined(BSP_SPI3_RX_USING_DMA) && !defined(SPI3_RX_DMA_INSTANCE)
+#if defined(BSP_UART1_RX_USING_DMA) && !defined(UART1_RX_DMA_INSTANCE)
+/* Pinned to DMA2 CH0 to stay controller-isolated from UART3 BootROM DMA1 CH2. */
+#if defined(BSP_UART1_TX_USING_DMA)
+#error "UART1 TX DMA conflicts with UART1 RX pinned to DMA2 CH0"
+#endif
+#if defined(BSP_SPI3_RX_USING_DMA) || defined(BSP_I2C3_TX_USING_DMA) || defined(BSP_ADC2_USING_DMA)
+#error "DMA2 CH0 is reserved exclusively for USART1 RX"
+#endif
+#if defined(BSP_UART3_RX_USING_DMA)
+#error "DMA1 CH2 is reserved exclusively for NTN UART3 BootROM upgrade"
+#endif
+#if defined(BSP_USING_TMR0_1A) || defined(BSP_USING_INPUT_CAPTURE_TMR6_1)
+#error "TMR0_1A / IRQ13 is reserved exclusively for USART1 RX timeout"
+#endif
+#define UART1_RX_DMA_INSTANCE    CM_DMA2
+#define UART1_RX_DMA_CHANNEL     DMA_CH0
+#define UART1_RX_DMA_CLOCK       (PWC_FCG0_DMA2 | PWC_FCG0_AOS)
+#define UART1_RX_DMA_TRIG_SELECT AOS_DMA2_0
+#define UART1_RX_DMA_TRANS_FLAG  DMA_FLAG_TC_CH0
+#define UART1_RX_DMA_IRQn        BSP_DMA2_CH0_IRQ_NUM
+#define UART1_RX_DMA_INT_PRIO    BSP_DMA2_CH0_IRQ_PRIO
+#define UART1_RX_DMA_INT_SRC     INT_SRC_DMA2_TC0
+#elif defined(BSP_SPI3_RX_USING_DMA) && !defined(SPI3_RX_DMA_INSTANCE)
 #define SPI3_RX_DMA_INSTANCE    CM_DMA2
 #define SPI3_RX_DMA_CHANNEL     DMA_CH0
 #define SPI3_RX_DMA_CLOCK       (PWC_FCG0_DMA2 | PWC_FCG0_AOS)

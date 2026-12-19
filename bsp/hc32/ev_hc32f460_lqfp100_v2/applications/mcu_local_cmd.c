@@ -187,6 +187,7 @@ static rt_bool_t handle_capability(const char *cmd, char *out, rt_size_t out_siz
                 "\r\n+MCUCAP:{\"udp\":true,\"domain\":true,\"rx_query\":true,"
                 "\"rx_push\":true,\"rx_push_verified\":false,"
                 "\"downlink_to_rs232\":false,\"factory_v2\":true,\"baud_probe\":1,\"link_chk\":1,"
+                "\"rx_error_counters\":true,"
 #ifdef NTN_OTA_APP
                 "\"upgrade\":true,\"ota_storage_ready\":%s,\"ota_layout\":%u,\"boot_abi\":%u,\"recovery_baud\":19200,"
                 "\"ota_max\":%u,\"raw_max\":256}\r\nOK\r\n",
@@ -1753,7 +1754,8 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
         rt_uint32_t ok_frames;
         rt_uint32_t reverts;
         rt_uint32_t base_rx_err;
-        pc_rs232_rx_err_counts_t rx_err;
+        pc_rs232_rx_diag_t rx_diag;
+        rt_bool_t diag_ok;
         char err_copy[32];
 
         level = rt_hw_interrupt_disable();
@@ -1771,16 +1773,20 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
         err_copy[sizeof(err_copy) - 1U] = '\0';
         rt_hw_interrupt_enable(level);
         cur_baud = pc_rs232_get_baudrate();
-        pc_rs232_get_rx_err_counts(&rx_err);
+        diag_ok = pc_rs232_get_rx_diag(&rx_diag);
         rt_snprintf(out, out_size,
                     "\r\n+MCUBAUDPROBE:{\"ver\":1,\"state\":\"%s\",\"sid\":\"%s\","
                     "\"orig_eff\":%u,\"orig_saved\":%u,\"cur\":%u,\"target\":%u,"
                     "\"expected_seq\":%u,\"ok_frames\":%u,\"reverts\":%u,"
-                    "\"rx_fe\":%u,\"rx_pe\":%u,\"rx_ore\":%u,\"rx_err\":%u,\"base_rx_err\":%u,"
+                    "\"rx_fe\":%u,\"rx_pe\":%u,\"rx_ore\":%u,"
+                    "\"dma_ovf\":%u,\"dma_err\":%u,\"rx_epoch\":%u,"
+                    "\"rx_err\":%u,\"base_rx_err\":%u,\"rx_diag_ok\":%s,"
                     "\"err\":\"%s\"}\r\nOK\r\n",
                     probe_state_name(st), sid, orig_eff, orig_saved, cur_baud,
                     target, exp_seq, ok_frames, reverts,
-                    rx_err.fe, rx_err.pe, rx_err.ore, rx_err.total, base_rx_err, err_copy);
+                    rx_diag.fe, rx_diag.pe, rx_diag.ore,
+                    rx_diag.dma_ovf, rx_diag.dma_err, rx_diag.epoch,
+                    rx_diag.total, base_rx_err, diag_ok ? "true" : "false", err_copy);
         return RT_TRUE;
     }
 
@@ -2012,8 +2018,13 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
         }
         {
             rt_tick_t now = rt_tick_get();
-            pc_rs232_rx_err_counts_t base_err;
-            pc_rs232_get_rx_err_counts(&base_err);
+            pc_rs232_rx_diag_t base_diag;
+            if (!pc_rs232_get_rx_diag(&base_diag))
+            {
+                rt_hw_interrupt_enable(level);
+                cmd_error(out, out_size, 3);
+                return RT_TRUE;
+            }
             s_probe_txn_seq++;
             rt_strncpy(s_probe_sid, sid, sizeof(s_probe_sid) - 1U);
             s_probe_sid[sizeof(s_probe_sid) - 1U] = '\0';
@@ -2025,7 +2036,7 @@ static rt_bool_t handle_baud_probe(const char *cmd, char *out, rt_size_t out_siz
             s_probe_idle_deadline = probe_cap_idle_deadline(now, idle_ms, s_probe_total_deadline);
             s_probe_expected_seq = 1U;
             s_probe_frames_ok = 0U;
-            s_probe_base_rx_err = base_err.total;
+            s_probe_base_rx_err = base_diag.total;
             rt_strncpy(s_probe_err, "NONE", sizeof(s_probe_err) - 1U);
 
             if (!is_enter || target_baud == orig_eff)
@@ -2177,19 +2188,23 @@ static rt_bool_t handle_link_chk(const char *cmd, char *out, rt_size_t out_size,
     }
 
     {
-        pc_rs232_rx_err_counts_t rx_err;
+        pc_rs232_rx_diag_t rx_diag;
+        rt_bool_t diag_ok;
         rt_uint32_t rx_err_delta;
         int n;
         rt_size_t pos;
 
-        pc_rs232_get_rx_err_counts(&rx_err);
-        rx_err_delta = (rx_err.total >= s_probe_base_rx_err)
-                       ? (rx_err.total - s_probe_base_rx_err)
-                       : rx_err.total;
+        diag_ok = pc_rs232_get_rx_diag(&rx_diag);
+        rx_err_delta = (!diag_ok) ? 1U :
+                       ((rx_diag.total >= s_probe_base_rx_err)
+                        ? (rx_diag.total - s_probe_base_rx_err)
+                        : (0xFFFFFFFFU - s_probe_base_rx_err + rx_diag.total + 1U));
         n = rt_snprintf(out, out_size,
                         "\r\n+MCULINKCHK:{\"sid\":\"%s\",\"seq\":%u,\"len\":%u,"
-                        "\"ul_ok\":true,\"rx_crc\":\"%08X\",\"rx_err\":%u,\"inv\":\"",
-                        sid, seq, (unsigned int)dec_len, rx_crc, rx_err_delta);
+                        "\"ul_ok\":true,\"rx_crc\":\"%08X\",\"rx_err\":%u,"
+                        "\"dma_ovf\":%u,\"rx_diag_ok\":%s,\"inv\":\"",
+                        sid, seq, (unsigned int)dec_len, rx_crc, rx_err_delta,
+                        rx_diag.dma_ovf, diag_ok ? "true" : "false");
         pos = (n > 0) ? (rt_size_t)n : 0U;
         if (pos + dec_len * 2U + 16U <= out_size)
         {

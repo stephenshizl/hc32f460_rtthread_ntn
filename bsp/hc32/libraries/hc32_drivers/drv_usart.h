@@ -67,8 +67,11 @@ struct hc32_uart_config
 #endif
 
 #ifdef RT_SERIAL_USING_DMA
+#ifndef HC32_UART_RX_LLP_MAX
+#define HC32_UART_RX_LLP_MAX 8U
+#endif
     struct hc32_uart_rxto *rx_timeout;
-    stc_dma_llp_descriptor_t llp_desc[2U];
+    stc_dma_llp_descriptor_t llp_desc[HC32_UART_RX_LLP_MAX];
     struct dma_config *dma_rx;
     struct hc32_uart_irq_config *tc_irq;
     struct dma_config *dma_tx;
@@ -81,13 +84,45 @@ struct hc32_uart
     struct hc32_uart_config *config;
 #ifdef RT_SERIAL_USING_DMA
     rt_size_t dma_rx_remaining_cnt;
+    rt_uint32_t dma_rx_llp_cnt;
+    rt_uint32_t dma_rx_desc_sz;
+    rt_uint32_t dma_rx_last_offset;
+    rt_uint32_t dma_rx_baud;
+    rt_tick_t dma_rx_last_pub_tick;
+    volatile rt_uint32_t dma_rx_published;
+    volatile rt_uint32_t dma_rx_max_backlog;
+    volatile rt_uint32_t dma_rx_ovf;
+    volatile rt_uint32_t dma_rx_req_err;
+    volatile rt_uint32_t dma_rx_trn_err;
+    volatile rt_uint32_t dma_rx_cursor_err;
+    volatile rt_uint32_t dma_rx_op_fail;
+    volatile rt_bool_t dma_rx_active;
+    volatile rt_bool_t dma_rx_reset_pending;
+    void (*ovf_cb)(void);
 #endif
     rt_uint16_t uart_dma_flag;
+    volatile rt_uint32_t rx_epoch;
     volatile rt_uint32_t rx_err_fe;
     volatile rt_uint32_t rx_err_pe;
     volatile rt_uint32_t rx_err_ore;
     struct rt_serial_device serial;
 };
+
+typedef struct
+{
+    rt_uint32_t fe;
+    rt_uint32_t pe;
+    rt_uint32_t ore;
+    rt_uint32_t dma_ovf;
+    rt_uint32_t dma_req_err;
+    rt_uint32_t dma_trn_err;
+    rt_uint32_t dma_cursor_err;
+    rt_uint32_t dma_op_fail;
+    rt_uint32_t published;
+    rt_uint32_t max_backlog;
+    rt_uint32_t epoch;
+    rt_bool_t dma_active;
+} hc32_uart_rx_diag_t;
 
 /*******************************************************************************
  * Global pre-processor symbols/macros ('#define')
@@ -103,6 +138,10 @@ struct hc32_uart
 int rt_hw_usart_init(void);
 rt_bool_t hc32_uart_get_rx_err_counts(const char *name, rt_uint32_t *fe,
                                       rt_uint32_t *pe, rt_uint32_t *ore);
+rt_bool_t hc32_uart_get_rx_diag(const char *name, hc32_uart_rx_diag_t *out);
+void hc32_uart_latch_rx_err(const char *name);
+void hc32_uart_register_ovf_cb(const char *name, void (*cb)(void));
+int32_t hc32_dma_ch_cmd_serialized(CM_DMA_TypeDef *DMAx, uint8_t ch, en_functional_state_t state);
 
 #ifdef __cplusplus
 }

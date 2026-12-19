@@ -75,7 +75,23 @@ typedef struct
     rt_uint32_t ore;
     rt_uint32_t total;
 } pc_rs232_rx_err_counts_t;
-void pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out);
+typedef struct
+{
+    rt_uint32_t fe;
+    rt_uint32_t pe;
+    rt_uint32_t ore;
+    rt_uint32_t dma_ovf;
+    rt_uint32_t dma_err;
+    rt_uint32_t dma_op_fail;
+    rt_uint32_t published;
+    rt_uint32_t max_backlog;
+    rt_uint32_t epoch;
+    rt_uint32_t total;
+    rt_bool_t dma_active;
+    rt_bool_t valid;
+} pc_rs232_rx_diag_t;
+rt_bool_t pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out);
+rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out);
 rt_bool_t pc_rs232_is_idle(rt_uint32_t quiet_ms);
 rt_bool_t pc_rs232_wait_tx_complete(rt_uint32_t timeout_ms);
 void pc_rs232_flush_rx(void);

@@ -20,6 +20,7 @@
 #include <math.h>
 #include "task_wdt.h"
 #include "ntn_upgrade.h"
+#include "drv_usart.h"
 #include <rthw.h>
 
 #define DBG_TAG "ntn.ms150"
@@ -2291,7 +2292,9 @@ rt_bool_t ntn_debug_lock_is_held(void)
     return _debug_locked;
 }
 
-static void upgrade_dma_rx_start(void)
+static volatile rt_uint32_t _upgrade_dma_op_fail = 0U;
+
+static rt_err_t upgrade_dma_rx_start(void)
 {
     stc_dma_init_t dma_init;
     stc_dma_llp_init_t llp_init;
@@ -2309,7 +2312,12 @@ static void upgrade_dma_rx_start(void)
     USART_ClearStatus(CM_USART3, USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN);
 
     FCG_Fcg0PeriphClockCmd(FCG0_PERIPH_DMA1 | FCG0_PERIPH_AOS, ENABLE);
-    DMA_ChCmd(CM_DMA1, DMA_CH2, DISABLE);
+    if (hc32_dma_ch_cmd_serialized(CM_DMA1, DMA_CH2, DISABLE) != LL_OK)
+    {
+        _upgrade_dma_op_fail++;
+        _upgrade_rx_overrun = RT_TRUE;
+        return -RT_EBUSY;
+    }
     DMA_ClearTransCompleteStatus(CM_DMA1, DMA_FLAG_TC_CH2 | DMA_FLAG_BTC_CH2);
 
     (void)DMA_StructInit(&dma_init);
@@ -2321,32 +2329,56 @@ static void upgrade_dma_rx_start(void)
     dma_init.u32TransCount = sizeof(_upgrade_buf);
     dma_init.u32SrcAddrInc = DMA_SRC_ADDR_FIX;
     dma_init.u32DestAddrInc = DMA_DEST_ADDR_INC;
-    (void)DMA_Init(CM_DMA1, DMA_CH2, &dma_init);
+    if (DMA_Init(CM_DMA1, DMA_CH2, &dma_init) != LL_OK)
+    {
+        _upgrade_dma_op_fail++;
+        _upgrade_rx_overrun = RT_TRUE;
+        return -RT_ERROR;
+    }
 
     (void)DMA_LlpStructInit(&llp_init);
     llp_init.u32State = DMA_LLP_DISABLE;
-    (void)DMA_LlpInit(CM_DMA1, DMA_CH2, &llp_init);
+    if (DMA_LlpInit(CM_DMA1, DMA_CH2, &llp_init) != LL_OK)
+    {
+        _upgrade_dma_op_fail++;
+        _upgrade_rx_overrun = RT_TRUE;
+        return -RT_ERROR;
+    }
 
     AOS_SetTriggerEventSrc(AOS_DMA1_2, EVT_SRC_USART3_RI);
     DMA_Cmd(CM_DMA1, ENABLE);
-    DMA_ChCmd(CM_DMA1, DMA_CH2, ENABLE);
+    if (hc32_dma_ch_cmd_serialized(CM_DMA1, DMA_CH2, ENABLE) != LL_OK)
+    {
+        _upgrade_dma_op_fail++;
+        _upgrade_rx_overrun = RT_TRUE;
+        return -RT_EBUSY;
+    }
     _upgrade_dma_tail = 0U;
     _upgrade_rx_overrun = RT_FALSE;
+    return RT_EOK;
 }
 
-static void upgrade_dma_rx_stop(void)
+static rt_err_t upgrade_dma_rx_stop(void)
 {
-    DMA_ChCmd(CM_DMA1, DMA_CH2, DISABLE);
+    int32_t ret = hc32_dma_ch_cmd_serialized(CM_DMA1, DMA_CH2, DISABLE);
+    if (ret != LL_OK)
+    {
+        _upgrade_dma_op_fail++;
+        return -RT_EBUSY;
+    }
     if (SET == USART_GetStatus(CM_USART3, USART_FLAG_RX_FULL))
     {
         (void)USART_ReadData(CM_USART3);
     }
     USART_ClearStatus(CM_USART3, USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN);
     USART_FuncCmd(CM_USART3, USART_INT_RX, ENABLE);
+    return RT_EOK;
 }
 
 rt_err_t ntn_upgrade_uart_acquire(void)
 {
+    rt_err_t res;
+
     if (!_inited || rt_mutex_take(&_mutex_cmd, 0) != RT_EOK)
         return -RT_EBUSY;
     if (_upgrade_uart || ntn_debug_lock_is_held() || _cmd_waiting || _pc_command_active)
@@ -2355,7 +2387,14 @@ rt_err_t ntn_upgrade_uart_acquire(void)
         return -RT_EBUSY;
     }
     _upgrade_uart = RT_TRUE;
-    ntn_upgrade_uart_flush();
+    res = upgrade_dma_rx_start();
+    if (res != RT_EOK)
+    {
+        _upgrade_uart = RT_FALSE;
+        USART_FuncCmd(CM_USART3, USART_INT_RX, ENABLE);
+        rt_mutex_release(&_mutex_cmd);
+        return res;
+    }
     rt_mutex_release(&_mutex_cmd);
     return RT_EOK;
 }
@@ -2366,7 +2405,10 @@ void ntn_upgrade_uart_release(void)
     {
         (void)ntn_upgrade_uart_set_baud(NTN_DEFAULT_BAUDRATE);
     }
-    upgrade_dma_rx_stop();
+    if (upgrade_dma_rx_stop() != RT_EOK)
+    {
+        LOG_W("UART3 DMA1 CH2 stop returned busy/error during release");
+    }
     rt_mutex_take(&_mutex_cmd, RT_WAITING_FOREVER);
     _cmd_recovery_required = RT_FALSE;
     _modem_sleeping = RT_FALSE;
@@ -2381,7 +2423,7 @@ void ntn_upgrade_uart_flush(void)
 {
     if (_upgrade_uart)
     {
-        upgrade_dma_rx_start();
+        (void)upgrade_dma_rx_start();
     }
 }
 
@@ -2398,8 +2440,7 @@ rt_err_t ntn_upgrade_uart_set_baud(rt_uint32_t baud_rate)
     if (rt_device_control(_ntn_dev, RT_DEVICE_CTRL_CONFIG, &cfg) != RT_EOK)
         return -RT_ERROR;
     _upgrade_baud = baud_rate;
-    ntn_upgrade_uart_flush();
-    return RT_EOK;
+    return upgrade_dma_rx_start();
 }
 
 rt_size_t ntn_upgrade_uart_write(const void *data, rt_size_t len)

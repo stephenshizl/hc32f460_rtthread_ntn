@@ -914,12 +914,11 @@ static void handle_frame(void)
     slot->wire_len = s_rx_len;
     slot->wire_crc = wire_crc;
     s_sequence = request.sequence;
-    pc_rs232_send(slot->reply, slot->reply_size);
-
     if (error == UPG_OK && s_pending_baud != 0U)
     {
-        (void)pc_rs232_wait_tx_complete(100U);
-        if (pc_rs232_set_baudrate(s_pending_baud) == RT_EOK)
+        rt_size_t ack_sent = pc_rs232_send(slot->reply, slot->reply_size);
+        rt_bool_t ack_drained = (ack_sent == slot->reply_size) && pc_rs232_wait_tx_complete(100U);
+        if (ack_drained && pc_rs232_set_baudrate(s_pending_baud) == RT_EOK)
         {
             if (s_pending_baud != s_entry_baud)
             {
@@ -936,9 +935,15 @@ static void handle_frame(void)
         }
         else
         {
+            s_baud_boosted = RT_FALSE;
+            s_baud_probe_pending = RT_FALSE;
             s_error = UPG_UART;
         }
         s_pending_baud = 0U;
+    }
+    else
+    {
+        (void)pc_rs232_send(slot->reply, slot->reply_size);
     }
     if (error == UPG_OK && request.type == NUPG_ABORT)
     {
@@ -976,6 +981,8 @@ rt_bool_t ntn_upgrade_pc_input(const rt_uint8_t *data, rt_size_t len)
             {
                 handle_frame();
                 s_rx_len = 0U;
+                /* Refresh activity after handle_frame() so a slow NOR erase never ages out trailing bytes. */
+                s_pc_activity = rt_tick_get();
             }
         }
     }

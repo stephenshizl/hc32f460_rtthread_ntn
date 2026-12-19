@@ -155,19 +155,45 @@ static rt_err_t pc_rs232_send_and_reconfig_guarded(const void *buf, rt_size_t le
 }
 
 static rt_uint32_t stub_rx_fe = 0, stub_rx_pe = 0, stub_rx_ore = 0;
+static rt_uint32_t stub_dma_ovf = 0, stub_dma_err = 0, stub_rx_epoch = 0;
+static rt_bool_t stub_rx_diag_ok = RT_TRUE;
 typedef struct {
     rt_uint32_t fe;
     rt_uint32_t pe;
     rt_uint32_t ore;
     rt_uint32_t total;
 } pc_rs232_rx_err_counts_t;
-static void pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out) {
-    if (!out) return;
+typedef struct {
+    rt_uint32_t fe;
+    rt_uint32_t pe;
+    rt_uint32_t ore;
+    rt_uint32_t dma_ovf;
+    rt_uint32_t dma_err;
+    rt_uint32_t dma_op_fail;
+    rt_uint32_t published;
+    rt_uint32_t max_backlog;
+    rt_uint32_t epoch;
+    rt_uint32_t total;
+    rt_bool_t dma_active;
+    rt_bool_t valid;
+} pc_rs232_rx_diag_t;
+static rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out) {
+    if (!out || !stub_rx_diag_ok) return RT_FALSE;
+    memset(out, 0, sizeof(*out));
     out->fe = stub_rx_fe;
     out->pe = stub_rx_pe;
     out->ore = stub_rx_ore;
-    out->total = stub_rx_fe + stub_rx_pe + stub_rx_ore;
+    out->dma_ovf = stub_dma_ovf;
+    out->dma_err = stub_dma_err;
+    out->epoch = stub_rx_epoch;
+    out->total = stub_rx_fe + stub_rx_pe + stub_rx_ore + stub_dma_ovf + stub_dma_err;
+    out->valid = RT_TRUE;
+    return RT_TRUE;
 }
+#define RS232_RX_OPEN_FLAG RT_DEVICE_FLAG_INT_RX
+#define RS232_UART_NAME "uart1"
+static void pc_rs232_on_dma_ovf(void) {}
+static void hc32_uart_register_ovf_cb(const char *n, void (*cb)(void)) { (void)n; (void)cb; }
 static void app_telemetry_discard_maint_partial(void) { stub_discard_calls++; }
 static void ntn_at_line_discard_partial(void) {}
 static rt_uint32_t param_get_rs232_baud(void) { return stub_cfg.rs232_baud; }

@@ -153,6 +153,18 @@ static void rs232_rx_thread_entry(void *parameter)
     }
 }
 
+#ifdef BSP_UART1_RX_USING_DMA
+#define RS232_RX_OPEN_FLAG  RT_DEVICE_FLAG_DMA_RX
+#else
+#define RS232_RX_OPEN_FLAG  RT_DEVICE_FLAG_INT_RX
+#endif
+
+static void pc_rs232_on_dma_ovf(void)
+{
+    /* Discard any partial AT/NUPG frame immediately after a DMA ring overflow/reset. */
+    _rx_flush_gen++;
+}
+
 /**
  * @brief Initialize PC RS232 serial interface (19200 8N1, idle timeout framing)
  */
@@ -188,12 +200,13 @@ int pc_rs232_init(void)
     _current_baud = cfg.baud_rate;
     _last_activity_tick = rt_tick_get();
 
-    /* 3. Open device with interrupt RX */
-    if (rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RT_DEVICE_FLAG_INT_RX) != RT_EOK)
+    /* 3. Open device (DMA2 CH0 RX when BSP_UART1_RX_USING_DMA is enabled, TX stays polling) */
+    if (rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG) != RT_EOK)
     {
-        LOG_E("Failed to open %s with INT_RX", RS232_UART_NAME);
+        LOG_E("Failed to open %s (flag=0x%x)", RS232_UART_NAME, (unsigned int)RS232_RX_OPEN_FLAG);
         return -RT_ERROR;
     }
+    hc32_uart_register_ovf_cb(RS232_UART_NAME, pc_rs232_on_dma_ovf);
 
     /* 4. Initialize synchronization primitives */
     rt_sem_init(&_sem_rx, "s232_rx", 0, RT_IPC_FLAG_PRIO);
@@ -314,8 +327,9 @@ static rt_err_t pc_rs232_set_baudrate_locked(rt_uint32_t baud_rate)
     }
 
     if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) == RT_EOK &&
-        rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RT_DEVICE_FLAG_INT_RX) == RT_EOK)
+        rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG) == RT_EOK)
     {
+        hc32_uart_register_ovf_cb(RS232_UART_NAME, pc_rs232_on_dma_ovf);
         rt_device_set_rx_indicate(_serial_dev, rs232_rx_ind);
         s_reopen_needed = RT_FALSE;
         _current_baud = baud_rate;
@@ -366,7 +380,8 @@ void pc_rs232_flush_rx(void)
     for (cap = 0U; cap < 64U && rt_device_read(_serial_dev, 0, discard, sizeof(discard)) > 0U; cap++)
     {
     }
-    USART_ClearStatus(CM_USART1, (USART_FLAG_PARITY_ERR | USART_FLAG_FRAME_ERR | USART_FLAG_OVERRUN));
+    /* Latch any pending FE/PE/ORE before clearing status flags so errors are never masked. */
+    hc32_uart_latch_rx_err(RS232_UART_NAME);
     for (cap = 0U; cap < 64U && rt_sem_trytake(&_sem_rx) == RT_EOK; cap++)
     {
     }
@@ -545,21 +560,56 @@ void pc_rs232_set_loopback(rt_bool_t enable)
     LOG_I("PC RS232 loopback echo mode: %s", enable ? "ENABLED" : "DISABLED");
 }
 
-void pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out)
+rt_bool_t pc_rs232_get_rx_diag(pc_rs232_rx_diag_t *out)
 {
-    rt_uint32_t fe = 0U;
-    rt_uint32_t pe = 0U;
-    rt_uint32_t ore = 0U;
+    hc32_uart_rx_diag_t raw;
 
     if (out == RT_NULL)
     {
-        return;
+        return RT_FALSE;
     }
-    (void)hc32_uart_get_rx_err_counts(RS232_UART_NAME, &fe, &pe, &ore);
-    out->fe = fe;
-    out->pe = pe;
-    out->ore = ore;
-    out->total = fe + pe + ore;
+    rt_memset(out, 0, sizeof(*out));
+    if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &raw))
+    {
+        out->valid = RT_FALSE;
+        return RT_FALSE;
+    }
+    out->fe = raw.fe;
+    out->pe = raw.pe;
+    out->ore = raw.ore;
+    out->dma_ovf = raw.dma_ovf;
+    out->dma_err = raw.dma_req_err + raw.dma_trn_err + raw.dma_cursor_err;
+    out->dma_op_fail = raw.dma_op_fail;
+    out->published = raw.published;
+    out->max_backlog = raw.max_backlog;
+    out->epoch = raw.epoch;
+    out->dma_active = raw.dma_active;
+    out->total = out->fe + out->pe + out->ore + out->dma_ovf + out->dma_err;
+    out->valid = RT_TRUE;
+    return RT_TRUE;
+}
+
+rt_bool_t pc_rs232_get_rx_err_counts(pc_rs232_rx_err_counts_t *out)
+{
+    pc_rs232_rx_diag_t diag;
+
+    if (out == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    if (!pc_rs232_get_rx_diag(&diag))
+    {
+        out->fe = 0U;
+        out->pe = 0U;
+        out->ore = 0U;
+        out->total = 0U;
+        return RT_FALSE;
+    }
+    out->fe = diag.fe;
+    out->pe = diag.pe;
+    out->ore = diag.ore;
+    out->total = diag.total;
+    return RT_TRUE;
 }
 
 /* ==================== FinSH / MSH Commands ==================== */
