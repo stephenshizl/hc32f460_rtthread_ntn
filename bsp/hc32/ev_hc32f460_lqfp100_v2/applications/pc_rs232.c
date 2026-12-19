@@ -85,6 +85,7 @@ static rt_err_t rs232_rx_ind(rt_device_t dev, rt_size_t size)
  */
 static void rs232_rx_thread_entry(void *parameter)
 {
+    rt_uint32_t last_flush_gen = _rx_flush_gen;
     RT_UNUSED(parameter);
 
     while (1)
@@ -96,6 +97,12 @@ static void rs232_rx_thread_entry(void *parameter)
             continue;
         }
         task_wdt_heartbeat_by_name("rs232");
+
+        if (_rx_flush_gen != last_flush_gen)
+        {
+            last_flush_gen = _rx_flush_gen;
+            ntn_upgrade_pc_reset_rx();
+        }
 
         rt_size_t frame_len = 0;
         rt_uint32_t flush_gen = _rx_flush_gen;
@@ -112,6 +119,8 @@ static void rs232_rx_thread_entry(void *parameter)
                 {
                     frame_len = 0U;
                     flush_gen = _rx_flush_gen;
+                    last_flush_gen = flush_gen;
+                    ntn_upgrade_pc_reset_rx();
                     continue;
                 }
                 frame_len += n;
@@ -139,12 +148,16 @@ static void rs232_rx_thread_entry(void *parameter)
             {
                 frame_len = 0U;
                 flush_gen = _rx_flush_gen;
+                last_flush_gen = flush_gen;
+                ntn_upgrade_pc_reset_rx();
             }
         }
 
         if (_rx_flush_gen != flush_gen)
         {
             frame_len = 0U;
+            last_flush_gen = _rx_flush_gen;
+            ntn_upgrade_pc_reset_rx();
         }
         if (frame_len > 0)
         {
@@ -163,6 +176,10 @@ static void pc_rs232_on_dma_ovf(void)
 {
     /* Discard any partial AT/NUPG frame immediately after a DMA ring overflow/reset. */
     _rx_flush_gen++;
+    if (_inited)
+    {
+        rt_sem_release(&_sem_rx);
+    }
 }
 
 /**
@@ -318,17 +335,39 @@ static rt_err_t pc_rs232_set_baudrate_locked(rt_uint32_t baud_rate)
     {
         if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) == RT_EOK)
         {
+#ifdef BSP_UART1_RX_USING_DMA
+            hc32_uart_rx_diag_t chk;
+            if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &chk) || !chk.dma_active)
+            {
+                LOG_E("PC RS232 DMA RX not active after reconfigure to %u bps", baud_rate);
+                return -RT_ERROR;
+            }
+#endif
             _current_baud = baud_rate;
             LOG_I("PC RS232 baudrate updated to: %u bps", baud_rate);
             return RT_EOK;
         }
-        (void)rt_device_close(_serial_dev);
+        /* Do not proceed to reopen fallback unless close confirmed DMA RX stopped safely. */
+        if (rt_device_close(_serial_dev) != RT_EOK)
+        {
+            LOG_E("PC RS232 close failed during baudrate recovery (%u bps); keeping ownership", baud_rate);
+            return -RT_EBUSY;
+        }
         s_reopen_needed = RT_TRUE;
     }
 
     if (rt_device_control(_serial_dev, RT_DEVICE_CTRL_CONFIG, &cfg) == RT_EOK &&
         rt_device_open(_serial_dev, RT_DEVICE_OFLAG_RDWR | RS232_RX_OPEN_FLAG) == RT_EOK)
     {
+#ifdef BSP_UART1_RX_USING_DMA
+        hc32_uart_rx_diag_t chk;
+        if (!hc32_uart_get_rx_diag(RS232_UART_NAME, &chk) || !chk.dma_active)
+        {
+            s_reopen_needed = (rt_device_close(_serial_dev) == RT_EOK) ? RT_TRUE : RT_FALSE;
+            LOG_E("PC RS232 DMA RX not active after reopen at %u bps", baud_rate);
+            return -RT_ERROR;
+        }
+#endif
         hc32_uart_register_ovf_cb(RS232_UART_NAME, pc_rs232_on_dma_ovf);
         rt_device_set_rx_indicate(_serial_dev, rs232_rx_ind);
         s_reopen_needed = RT_FALSE;

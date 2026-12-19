@@ -189,6 +189,9 @@ extern "C" {
 #if defined(BSP_USING_TMR0_1A) || defined(BSP_USING_INPUT_CAPTURE_TMR6_1)
 #error "TMR0_1A / IRQ13 is reserved exclusively for USART1 RX timeout"
 #endif
+#if defined(BSP_USING_TMRA_1) || defined(BSP_USING_PULSE_ENCODER_TMRA_1) || defined(BSP_USING_PWM_TMRA_1)
+#error "TMRA_1 / AOS_TMRA_0 is reserved exclusively for USART1 RX DMA2 TC0 hardware counter"
+#endif
 #define UART1_RX_DMA_INSTANCE    CM_DMA2
 #define UART1_RX_DMA_CHANNEL     DMA_CH0
 #define UART1_RX_DMA_CLOCK       (PWC_FCG0_DMA2 | PWC_FCG0_AOS)

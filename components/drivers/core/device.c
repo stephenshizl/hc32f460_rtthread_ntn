@@ -313,7 +313,14 @@ rt_err_t rt_device_close(rt_device_t dev)
 
     /* set open flag */
     if (result == RT_EOK || result == -RT_ENOSYS)
+    {
         dev->open_flag = RT_DEVICE_OFLAG_CLOSE;
+    }
+    else
+    {
+        /* Keep reference count and open_flag consistent so close can be retried safely. */
+        dev->ref_count++;
+    }
 
     return result;
 }

@@ -87,6 +87,8 @@ struct hc32_uart
     rt_uint32_t dma_rx_llp_cnt;
     rt_uint32_t dma_rx_desc_sz;
     rt_uint32_t dma_rx_last_offset;
+    rt_uint16_t dma_rx_last_tc_cnt;
+    rt_bool_t dma_rx_hw_cnt_ok;
     rt_uint32_t dma_rx_baud;
     rt_tick_t dma_rx_last_pub_tick;
     volatile rt_uint32_t dma_rx_published;

@@ -851,33 +851,68 @@ static rt_err_t hc32_uart_dma_rx_stop_locked(struct hc32_uart *uart)
 {
     struct dma_config *uart_dma;
     int32_t ll_ret;
+    rt_uint32_t orig_dma_irq_en = 0U;
+    rt_uint32_t orig_rto_irq_en = 0U;
+    rt_uint32_t req_flag, trn_flag;
+    rt_bool_t req_err, trn_err;
 
     RT_ASSERT(RT_NULL != uart);
     if (uart->config->dma_rx == RT_NULL || uart->config->dma_rx->Instance == RT_NULL)
     {
         uart->dma_rx_active = RT_FALSE;
+        uart->dma_rx_hw_cnt_ok = RT_FALSE;
         return RT_EOK;
     }
     uart_dma = uart->config->dma_rx;
+    orig_dma_irq_en = NVIC_GetEnableIRQ(uart_dma->irq_config.irq_num);
     if (uart->config->rx_timeout != RT_NULL && uart->config->rx_timeout->TMR0_Instance != RT_NULL)
     {
-        USART_FuncCmd(uart->config->Instance, (USART_RX_TIMEOUT | USART_INT_RX_TIMEOUT), DISABLE);
+        orig_rto_irq_en = NVIC_GetEnableIRQ(uart->config->rx_timeout->irq_config.irq_num);
         NVIC_DisableIRQ(uart->config->rx_timeout->irq_config.irq_num);
-        TMR0_Stop(uart->config->rx_timeout->TMR0_Instance, uart->config->rx_timeout->channel);
-        USART_ClearStatus(uart->config->Instance, USART_FLAG_RX_TIMEOUT);
-        NVIC_ClearPendingIRQ(uart->config->rx_timeout->irq_config.irq_num);
     }
     NVIC_DisableIRQ(uart_dma->irq_config.irq_num);
     ll_ret = hc32_dma_ch_cmd_serialized(uart_dma->Instance, uart_dma->channel, DISABLE);
     if (ll_ret != LL_OK)
     {
+        /* DMA could not be confirmed stopped: restore IRQs, keep active state and buffer ownership. */
+        if (orig_dma_irq_en != 0U)
+        {
+            NVIC_EnableIRQ(uart_dma->irq_config.irq_num);
+        }
+        if (orig_rto_irq_en != 0U && uart->config->rx_timeout != RT_NULL && uart->config->rx_timeout->TMR0_Instance != RT_NULL)
+        {
+            NVIC_EnableIRQ(uart->config->rx_timeout->irq_config.irq_num);
+        }
         uart->dma_rx_op_fail++;
         return -RT_EBUSY;
     }
+    if (uart->config->rx_timeout != RT_NULL && uart->config->rx_timeout->TMR0_Instance != RT_NULL)
+    {
+        USART_FuncCmd(uart->config->Instance, (USART_RX_TIMEOUT | USART_INT_RX_TIMEOUT), DISABLE);
+        TMR0_Stop(uart->config->rx_timeout->TMR0_Instance, uart->config->rx_timeout->channel);
+        USART_ClearStatus(uart->config->Instance, USART_FLAG_RX_TIMEOUT);
+        NVIC_ClearPendingIRQ(uart->config->rx_timeout->irq_config.irq_num);
+    }
+#if defined(HC32F460) && defined(BSP_UART1_RX_USING_DMA)
+    if (uart_dma->Instance == CM_DMA2 && uart_dma->channel == DMA_CH0)
+    {
+        CLR_REG8_BIT(CM_TMRA_1->BCSTRL, TMRA_BCSTRL_START);
+        WRITE_REG16(CM_TMRA_1->HCUPR, 0U);
+        WRITE_REG16(CM_TMRA_1->CNTER, 0U);
+    }
+#endif
     USART_FuncCmd(uart->config->Instance, USART_INT_RX, DISABLE);
+    /* Latch any pending DMA error flags before clearing them so diagnostics are never lost. */
+    req_flag = DMA_ERR_REQ_FLAG(uart_dma->channel);
+    trn_flag = DMA_ERR_TRN_FLAG(uart_dma->channel);
+    req_err = (SET == DMA_GetErrStatus(uart_dma->Instance, req_flag)) ? RT_TRUE : RT_FALSE;
+    trn_err = (SET == DMA_GetErrStatus(uart_dma->Instance, trn_flag)) ? RT_TRUE : RT_FALSE;
+    if (req_err) uart->dma_rx_req_err++;
+    if (trn_err) uart->dma_rx_trn_err++;
     DMA_ClearTransCompleteStatus(uart_dma->Instance, DMA_TC_FLAG(uart_dma->channel) | DMA_BTC_FLAG(uart_dma->channel));
-    DMA_ClearErrStatus(uart_dma->Instance, DMA_ERR_REQ_FLAG(uart_dma->channel) | DMA_ERR_TRN_FLAG(uart_dma->channel));
+    DMA_ClearErrStatus(uart_dma->Instance, req_flag | trn_flag);
     NVIC_ClearPendingIRQ(uart_dma->irq_config.irq_num);
+    uart->dma_rx_hw_cnt_ok = RT_FALSE;
     uart->dma_rx_active = RT_FALSE;
     return RT_EOK;
 }
@@ -980,10 +1015,32 @@ static rt_err_t hc32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag
         uart->dma_rx_llp_cnt = desc_cnt;
         uart->dma_rx_desc_sz = desc_sz;
         uart->dma_rx_last_offset = 0U;
+        uart->dma_rx_last_tc_cnt = 0U;
+        uart->dma_rx_hw_cnt_ok = RT_FALSE;
         uart->dma_rx_remaining_cnt = desc_sz;
         uart->dma_rx_baud = serial->config.baud_rate;
         uart->dma_rx_last_pub_tick = rt_tick_get();
         uart->dma_rx_reset_pending = RT_FALSE;
+
+#if defined(HC32F460) && defined(BSP_UART1_RX_USING_DMA)
+        if (uart_dma->Instance == CM_DMA2 && uart_dma->channel == DMA_CH0)
+        {
+            /* Hardware TC0 pulse counter on CM_TMRA_1 distinguishes +512 B from +4608 B
+             * even when CPU interrupts are fully masked and the line was idle before the burst. */
+            FCG_Fcg2PeriphClockCmd(FCG2_PERIPH_TMRA_1, ENABLE);
+            WRITE_REG8(CM_TMRA_1->BCSTRL, 0U);
+            WRITE_REG8(CM_TMRA_1->BCSTRH, 0U);
+            WRITE_REG16(CM_TMRA_1->CNTER, 0U);
+            WRITE_REG16(CM_TMRA_1->PERAR, 0xFFFFU);
+            WRITE_REG16(CM_TMRA_1->HCONR, 0U);
+            WRITE_REG16(CM_TMRA_1->HCDOR, 0U);
+            WRITE_REG16(CM_TMRA_1->HCUPR, TMRA_HCUPR_HCUP10);
+            AOS_SetTriggerEventSrc(AOS_TMRA_0, EVT_SRC_DMA2_TC0);
+            WRITE_REG8(CM_TMRA_1->BCSTRL, TMRA_BCSTRL_DIR | TMRA_BCSTRL_START);
+            uart->dma_rx_last_tc_cnt = READ_REG16(CM_TMRA_1->CNTER);
+            uart->dma_rx_hw_cnt_ok = RT_TRUE;
+        }
+#endif
 
         /* Initialization uart rx timeout for short-packet DMA publication */
         hc32_uart_rx_timeout(serial);
@@ -1001,6 +1058,17 @@ static rt_err_t hc32_dma_config(struct rt_serial_device *serial, rt_ubase_t flag
                 NVIC_DisableIRQ(uart->config->rx_timeout->irq_config.irq_num);
                 TMR0_Stop(uart->config->rx_timeout->TMR0_Instance, uart->config->rx_timeout->channel);
             }
+#if defined(HC32F460) && defined(BSP_UART1_RX_USING_DMA)
+            if (uart_dma->Instance == CM_DMA2 && uart_dma->channel == DMA_CH0)
+            {
+                CLR_REG8_BIT(CM_TMRA_1->BCSTRL, TMRA_BCSTRL_START);
+                WRITE_REG16(CM_TMRA_1->HCUPR, 0U);
+                WRITE_REG16(CM_TMRA_1->CNTER, 0U);
+            }
+#endif
+            (void)hc32_dma_ch_cmd_serialized(uart_dma->Instance, uart_dma->channel, DISABLE);
+            uart->dma_rx_hw_cnt_ok = RT_FALSE;
+            uart->dma_rx_active = RT_FALSE;
             uart->dma_rx_op_fail++;
             return -RT_ERROR;
         }
@@ -1055,7 +1123,10 @@ static void hc32_uart_dma_rx_publish(struct hc32_uart *uart, rt_bool_t from_tc)
     rt_uint32_t buf_start, addr1, addr2;
     rt_uint32_t tc_flag, btc_flag, req_flag, trn_flag;
     rt_bool_t tc_latched, req_err, trn_err, cursor_err, crossed_desc;
-    rt_bool_t wrapped_zero, wrapped_short, fifo_ovf, time_ambig;
+    rt_bool_t wrapped_zero, wrapped_short, fifo_ovf, time_ambig, hw_cnt_used, hw_cnt_ovf;
+    rt_uint16_t hw_tc_cnt = 0U, hw_tc1 = 0U, hw_tc2 = 0U, desc_delta = 0U;
+    rt_int32_t exact_signed = 0;
+    rt_uint32_t retry;
     rt_uint32_t elapsed_ms, ring_wire_ms;
     rt_tick_t now;
     void (*ovf_cb)(void) = RT_NULL;
@@ -1090,20 +1161,57 @@ static void hc32_uart_dma_rx_publish(struct hc32_uart *uart, rt_bool_t from_tc)
         if (trn_err) uart->dma_rx_trn_err++;
     }
 
-    addr1 = DMA_MON_DEST_ADDR(uart_dma->Instance, uart_dma->channel);
-    tc_latched = (from_tc || (SET == DMA_GetTransCompleteStatus(uart_dma->Instance, tc_flag))) ? RT_TRUE : RT_FALSE;
-    if (tc_latched)
+    hw_cnt_used = RT_FALSE;
+#if defined(HC32F460) && defined(BSP_UART1_RX_USING_DMA)
+    if (uart->dma_rx_hw_cnt_ok && uart_dma->Instance == CM_DMA2 && uart_dma->channel == DMA_CH0)
     {
-        DMA_ClearTransCompleteStatus(uart_dma->Instance, tc_flag | btc_flag);
+        hw_cnt_used = RT_TRUE;
     }
-    addr2 = DMA_MON_DEST_ADDR(uart_dma->Instance, uart_dma->channel);
-    if (addr2 != addr1 && !tc_latched)
+#endif
+
+    tc_latched = from_tc ? RT_TRUE : RT_FALSE;
+    addr1 = 0U;
+    addr2 = 0U;
+    for (retry = 0U; retry < 8U; retry++)
     {
-        if (SET == DMA_GetTransCompleteStatus(uart_dma->Instance, tc_flag))
+        if (hw_cnt_used)
+        {
+#if defined(HC32F460) && defined(BSP_UART1_RX_USING_DMA)
+            hw_tc1 = READ_REG16(CM_TMRA_1->CNTER);
+#endif
+        }
+        addr1 = DMA_MON_DEST_ADDR(uart_dma->Instance, uart_dma->channel);
+        if (!tc_latched && (SET == DMA_GetTransCompleteStatus(uart_dma->Instance, tc_flag)))
+        {
+            tc_latched = RT_TRUE;
+        }
+        if (tc_latched)
+        {
+            DMA_ClearTransCompleteStatus(uart_dma->Instance, tc_flag | btc_flag);
+            if (!from_tc)
+            {
+                /* RTO already drained this TC0 boundary; clear stale pending NVIC bit too. */
+                NVIC_ClearPendingIRQ(uart_dma->irq_config.irq_num);
+            }
+        }
+        addr2 = DMA_MON_DEST_ADDR(uart_dma->Instance, uart_dma->channel);
+        if (hw_cnt_used)
+        {
+#if defined(HC32F460) && defined(BSP_UART1_RX_USING_DMA)
+            hw_tc2 = READ_REG16(CM_TMRA_1->CNTER);
+#endif
+        }
+        if (addr1 == addr2 && (!hw_cnt_used || hw_tc1 == hw_tc2))
+        {
+            hw_tc_cnt = hw_tc2;
+            break;
+        }
+        if (!tc_latched && (SET == DMA_GetTransCompleteStatus(uart_dma->Instance, tc_flag)))
         {
             tc_latched = RT_TRUE;
             DMA_ClearTransCompleteStatus(uart_dma->Instance, tc_flag | btc_flag);
         }
+        hw_tc_cnt = hw_tc2;
     }
 
     cursor_err = RT_FALSE;
@@ -1140,21 +1248,42 @@ static void hc32_uart_dma_rx_publish(struct hc32_uart *uart, rt_bool_t from_tc)
         unread = bufsz - (rt_uint32_t)(rx_fifo->get_index - rx_fifo->put_index);
     }
 
-    elapsed_ms = (rt_uint32_t)(((rt_uint64_t)(now - uart->dma_rx_last_pub_tick) * 1000U) / RT_TICK_PER_SECOND);
-    ring_wire_ms = (uart->dma_rx_baud > 0U)
-                   ? (rt_uint32_t)(((rt_uint64_t)bufsz * 10U * 1000U) / uart->dma_rx_baud)
-                   : 160U;
-
-    wrapped_zero = (tc_latched && delta_mod == 0U) ? RT_TRUE : RT_FALSE;
-    wrapped_short = (tc_latched && !crossed_desc) ? RT_TRUE : RT_FALSE;
-    fifo_ovf = (unread + delta_mod >= bufsz) ? RT_TRUE : RT_FALSE;
-    /* Only flag elapsed-time ambiguity when unread bytes were already pending
-     * (consumer stalled); an idle line followed by a normal 512 B TC burst is valid. */
-    time_ambig = (tc_latched && unread > 0U && elapsed_ms >= ring_wire_ms) ? RT_TRUE : RT_FALSE;
-
-    if (req_err || trn_err || cursor_err || wrapped_zero || wrapped_short || fifo_ovf || time_ambig)
+    hw_cnt_ovf = RT_FALSE;
+    if (hw_cnt_used)
     {
-        if (wrapped_zero || wrapped_short || fifo_ovf || time_ambig)
+        rt_uint32_t last_rem = last_off % desc_sz;
+        rt_uint32_t hw_rem = hw_off % desc_sz;
+        desc_delta = (rt_uint16_t)(hw_tc_cnt - uart->dma_rx_last_tc_cnt);
+        exact_signed = (rt_int32_t)((rt_uint32_t)desc_delta * desc_sz) +
+                       (rt_int32_t)hw_rem - (rt_int32_t)last_rem;
+        if (exact_signed < 0 ||
+            (((rt_uint32_t)exact_signed % bufsz) != delta_mod) ||
+            (unread + (rt_uint32_t)exact_signed >= bufsz))
+        {
+            hw_cnt_ovf = RT_TRUE;
+        }
+        /* With CM_TMRA_1 counting every real DMA2_TC0 pulse, a stale pending TC ISR with
+         * desc_delta == 0 and exact_signed == 0 is harmless (already published by RTO). */
+        wrapped_zero = RT_FALSE;
+        wrapped_short = RT_FALSE;
+        fifo_ovf = (exact_signed >= 0 && (unread + (rt_uint32_t)exact_signed >= bufsz)) ? RT_TRUE : RT_FALSE;
+        time_ambig = RT_FALSE;
+    }
+    else
+    {
+        elapsed_ms = (rt_uint32_t)(((rt_uint64_t)(now - uart->dma_rx_last_pub_tick) * 1000U) / RT_TICK_PER_SECOND);
+        ring_wire_ms = (uart->dma_rx_baud > 0U)
+                       ? (rt_uint32_t)(((rt_uint64_t)bufsz * 10U * 1000U) / uart->dma_rx_baud)
+                       : 160U;
+        wrapped_zero = (tc_latched && delta_mod == 0U) ? RT_TRUE : RT_FALSE;
+        wrapped_short = (tc_latched && !crossed_desc) ? RT_TRUE : RT_FALSE;
+        fifo_ovf = (unread + delta_mod >= bufsz) ? RT_TRUE : RT_FALSE;
+        time_ambig = (tc_latched && unread > 0U && elapsed_ms >= ring_wire_ms) ? RT_TRUE : RT_FALSE;
+    }
+
+    if (req_err || trn_err || cursor_err || hw_cnt_ovf || wrapped_zero || wrapped_short || fifo_ovf || time_ambig)
+    {
+        if (hw_cnt_ovf || wrapped_zero || wrapped_short || fifo_ovf || time_ambig)
         {
             uart->dma_rx_ovf++;
         }
@@ -1164,6 +1293,10 @@ static void hc32_uart_dma_rx_publish(struct hc32_uart *uart, rt_bool_t from_tc)
         rx_fifo->put_index = (rt_uint16_t)hw_off;
         rx_fifo->is_full = RT_FALSE;
         uart->dma_rx_last_offset = hw_off;
+        if (hw_cnt_used)
+        {
+            uart->dma_rx_last_tc_cnt = hw_tc_cnt;
+        }
         uart->dma_rx_last_pub_tick = now;
         uart->rx_epoch++;
         ovf_cb = uart->ovf_cb;
@@ -1183,12 +1316,20 @@ static void hc32_uart_dma_rx_publish(struct hc32_uart *uart, rt_bool_t from_tc)
             uart->dma_rx_max_backlog = backlog;
         }
         uart->dma_rx_last_offset = hw_off;
+        if (hw_cnt_used)
+        {
+            uart->dma_rx_last_tc_cnt = hw_tc_cnt;
+        }
         uart->dma_rx_published += delta_mod;
         uart->dma_rx_last_pub_tick = now;
         rt_hw_serial_isr(serial, RT_SERIAL_EVENT_RX_DMADONE | ((int)delta_mod << 8));
     }
     else
     {
+        if (hw_cnt_used)
+        {
+            uart->dma_rx_last_tc_cnt = hw_tc_cnt;
+        }
         uart->dma_rx_last_pub_tick = now;
     }
     rt_hw_interrupt_enable(level);

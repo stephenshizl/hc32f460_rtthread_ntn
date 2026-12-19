@@ -821,7 +821,12 @@ static rt_err_t rt_serial_open(struct rt_device *dev, rt_uint16_t oflag)
                 rx_fifo->is_full = RT_FALSE;
                 serial->serial_rx = rx_fifo;
                 /* configure fifo address and length to low level device */
-                serial->ops->control(serial, RT_DEVICE_CTRL_CONFIG, (void *) RT_DEVICE_FLAG_DMA_RX);
+                if (serial->ops->control(serial, RT_DEVICE_CTRL_CONFIG, (void *) RT_DEVICE_FLAG_DMA_RX) != RT_EOK)
+                {
+                    rt_free(rx_fifo);
+                    serial->serial_rx = RT_NULL;
+                    return -RT_ERROR;
+                }
             }
             dev->open_flag |= RT_DEVICE_FLAG_DMA_RX;
         }
@@ -924,7 +929,12 @@ static rt_err_t rt_serial_close(struct rt_device *dev)
     else if (dev->open_flag & RT_DEVICE_FLAG_DMA_RX)
     {
         /* configure low level device */
-        serial->ops->control(serial, RT_DEVICE_CTRL_CLR_INT, (void *) RT_DEVICE_FLAG_DMA_RX);
+        rt_err_t ctrl_ret = serial->ops->control(serial, RT_DEVICE_CTRL_CLR_INT, (void *) RT_DEVICE_FLAG_DMA_RX);
+        if (ctrl_ret != RT_EOK)
+        {
+            /* Keep DMA_RX flag and buffer ownership intact if DMA could not be stopped. */
+            return ctrl_ret;
+        }
         dev->open_flag &= ~RT_DEVICE_FLAG_DMA_RX;
 
         if (serial->config.bufsz == 0)

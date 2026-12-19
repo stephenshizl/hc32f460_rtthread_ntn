@@ -908,22 +908,18 @@ static void handle_frame(void)
     }
 
     slot = &s_history[s_history_head];
-    s_history_head = (s_history_head + 1U) % HISTORY_SLOTS;
-    slot->reply_size = nupg_encode(slot->reply, sizeof(slot->reply), &reply);
-    slot->sequence = request.sequence;
-    slot->wire_len = s_rx_len;
-    slot->wire_crc = wire_crc;
-    s_sequence = request.sequence;
     if (error == UPG_OK && s_pending_baud != 0U)
     {
-        rt_size_t ack_sent = pc_rs232_send(slot->reply, slot->reply_size);
-        rt_bool_t ack_drained = (ack_sent == slot->reply_size) && pc_rs232_wait_tx_complete(100U);
+        rt_uint8_t ack_wire[NUPG_OVERHEAD + 16U];
+        rt_size_t ack_len = nupg_encode(ack_wire, sizeof(ack_wire), &reply);
+        rt_size_t ack_sent = pc_rs232_send(ack_wire, ack_len);
+        rt_bool_t ack_drained = (ack_sent == ack_len) && pc_rs232_wait_tx_complete(100U);
         if (ack_drained && pc_rs232_set_baudrate(s_pending_baud) == RT_EOK)
         {
             if (s_pending_baud != s_entry_baud)
             {
                 s_baud_boosted = RT_TRUE;
-                s_baud_probe_seq = s_sequence;
+                s_baud_probe_seq = request.sequence;
                 s_baud_probe_tick = rt_tick_get();
                 s_baud_probe_pending = RT_TRUE;
             }
@@ -932,17 +928,34 @@ static void handle_frame(void)
                 s_baud_boosted = RT_FALSE;
                 s_baud_probe_pending = RT_FALSE;
             }
+            memcpy(slot->reply, ack_wire, ack_len);
+            slot->reply_size = ack_len;
         }
         else
         {
+            /* Never cache an ACK for a baud switch that failed TX drain or hardware reconfig. */
             s_baud_boosted = RT_FALSE;
             s_baud_probe_pending = RT_FALSE;
             s_error = UPG_UART;
+            payload[3] = UPG_UART;
+            reply.type = NUPG_ERROR;
+            slot->reply_size = nupg_encode(slot->reply, sizeof(slot->reply), &reply);
         }
+        s_history_head = (s_history_head + 1U) % HISTORY_SLOTS;
+        slot->sequence = request.sequence;
+        slot->wire_len = s_rx_len;
+        slot->wire_crc = wire_crc;
+        s_sequence = request.sequence;
         s_pending_baud = 0U;
     }
     else
     {
+        s_history_head = (s_history_head + 1U) % HISTORY_SLOTS;
+        slot->reply_size = nupg_encode(slot->reply, sizeof(slot->reply), &reply);
+        slot->sequence = request.sequence;
+        slot->wire_len = s_rx_len;
+        slot->wire_crc = wire_crc;
+        s_sequence = request.sequence;
         (void)pc_rs232_send(slot->reply, slot->reply_size);
     }
     if (error == UPG_OK && request.type == NUPG_ABORT)
@@ -952,6 +965,13 @@ static void handle_frame(void)
         release_deflate_window();
         restore_pc_baud();
     }
+}
+
+void ntn_upgrade_pc_reset_rx(void)
+{
+    /* Drop only an in-progress partial wire frame; preserve committed session/seq/offset. */
+    s_rx_len = 0U;
+    s_pc_activity = rt_tick_get();
 }
 
 rt_bool_t ntn_upgrade_pc_input(const rt_uint8_t *data, rt_size_t len)
