@@ -709,6 +709,82 @@ rt_bool_t hc32_uart_get_rx_diag(const char *name, hc32_uart_rx_diag_t *out)
     return RT_TRUE;
 }
 
+rt_bool_t hc32_uart_get_rx_live_state(const char *name, hc32_uart_rx_live_t *out)
+{
+    struct hc32_uart *uart = hc32_uart_find(name);
+    struct rt_serial_rx_fifo *rx_fifo;
+    rt_uint32_t bufsz;
+    rt_base_t level;
+
+    if (out == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    rt_memset(out, 0, sizeof(*out));
+    if (uart == RT_NULL || uart->config->Instance == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    level = rt_hw_interrupt_disable();
+    rx_fifo = (struct rt_serial_rx_fifo *)uart->serial.serial_rx;
+    bufsz = uart->serial.config.bufsz;
+    if (rx_fifo != RT_NULL && bufsz > 0U)
+    {
+        if (rx_fifo->is_full)
+        {
+            out->sw_fifo_len = bufsz;
+        }
+        else if (rx_fifo->put_index >= rx_fifo->get_index)
+        {
+            out->sw_fifo_len = (rt_uint32_t)(rx_fifo->put_index - rx_fifo->get_index);
+        }
+        else
+        {
+            out->sw_fifo_len = bufsz - (rt_uint32_t)(rx_fifo->get_index - rx_fifo->put_index);
+        }
+    }
+    out->sr_rxne = (USART_GetStatus(uart->config->Instance, USART_FLAG_RX_FULL) == SET) ? 1U : 0U;
+#ifdef RT_SERIAL_USING_DMA
+    if (uart->dma_rx_active && !uart->dma_rx_quarantined &&
+        uart->config->dma_rx != RT_NULL && uart->config->dma_rx->Instance != RT_NULL &&
+        rx_fifo != RT_NULL && bufsz > 0U)
+    {
+        rt_uint32_t buf_start = (rt_uint32_t)rx_fifo->buffer;
+        rt_uint32_t addr = DMA_MON_DEST_ADDR(uart->config->dma_rx->Instance, uart->config->dma_rx->channel);
+        out->last_published_pos = uart->dma_rx_last_offset;
+        if (addr == buf_start + bufsz)
+        {
+            out->hw_pos = 0U;
+        }
+        else if (addr >= buf_start && addr < buf_start + bufsz)
+        {
+            out->hw_pos = addr - buf_start;
+        }
+        else
+        {
+            /* Cursor outside buffer: report dirty mismatch so switch never commits blindly. */
+            out->hw_pos = (out->last_published_pos + 1U) % bufsz;
+        }
+#if defined(HC32F460) && defined(BSP_UART1_RX_USING_DMA)
+        if (uart->dma_rx_hw_cnt_ok &&
+            uart->config->dma_rx->Instance == CM_DMA2 &&
+            uart->config->dma_rx->channel == DMA_CH0)
+        {
+            rt_uint16_t hw_tc = READ_REG16(CM_TMRA_1->CNTER);
+            if (hw_tc != uart->dma_rx_last_tc_cnt && out->hw_pos == out->last_published_pos)
+            {
+                /* Full-ring wraparound: force dirty mismatch when TC count moved! */
+                out->hw_pos = (out->last_published_pos + 1U) % bufsz;
+            }
+        }
+#endif
+    }
+#endif
+    out->valid = RT_TRUE;
+    rt_hw_interrupt_enable(level);
+    return RT_TRUE;
+}
+
 void hc32_uart_latch_rx_err(const char *name)
 {
     struct hc32_uart *uart = hc32_uart_find(name);

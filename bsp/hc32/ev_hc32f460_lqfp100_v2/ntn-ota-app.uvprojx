@@ -504,7 +504,7 @@
               <FileType>1</FileType>
               <FilePath>applications\xtal32_fcm.c</FilePath>
             </File>
-          <File><FileName>ota_identity.c</FileName><FileType>1</FileType><FilePath>boot\ota_identity.c</FilePath></File><File><FileName>ota_app.c</FileName><FileType>1</FileType><FilePath>boot\ota_app.c</FilePath></File><File><FileName>ota_flash.c</FileName><FileType>1</FileType><FilePath>boot\ota_flash.c</FilePath></File></Files>
+          <File><FileName>bt_data_arbiter.c</FileName><FileType>1</FileType><FilePath>applications\bt_data_arbiter.c</FilePath></File><File><FileName>ota_identity.c</FileName><FileType>1</FileType><FilePath>boot\ota_identity.c</FilePath></File><File><FileName>ota_app.c</FileName><FileType>1</FileType><FilePath>boot\ota_app.c</FilePath></File><File><FileName>ota_flash.c</FileName><FileType>1</FileType><FilePath>boot\ota_flash.c</FilePath></File></Files>
         </Group>
         <Group>
           <GroupName>CPU</GroupName>

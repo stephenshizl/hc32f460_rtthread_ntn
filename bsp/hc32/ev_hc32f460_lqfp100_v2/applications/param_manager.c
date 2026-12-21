@@ -554,6 +554,41 @@ rt_uint32_t param_get_endpoint_identity(void)
     return hash;
 }
 
+void param_get_raw_route_meta(param_raw_route_meta_t *out_meta)
+{
+    rt_uint32_t hash = 2166136261UL;
+    const rt_uint8_t *p;
+    rt_size_t i;
+    if (out_meta == RT_NULL)
+    {
+        return;
+    }
+    rt_mutex_take(&s_param_lock, RT_WAITING_FOREVER);
+    out_meta->work_mode = s_config.work_mode;
+    out_meta->raw_block_len = s_config.raw_block_len;
+    out_meta->revision = s_config.revision;
+    if (s_config.host[0] == '\0' || s_config.remote_port == 0U)
+    {
+        out_meta->endpoint_valid = 0U;
+        out_meta->endpoint_id = 0U;
+    }
+    else
+    {
+        p = (const rt_uint8_t *)s_config.host;
+        for (i = 0U; s_config.host[i] != '\0'; i++)
+        {
+            hash = (hash ^ p[i]) * 16777619UL;
+        }
+        hash = (hash ^ (rt_uint8_t)(s_config.remote_port & 0xFFU)) * 16777619UL;
+        hash = (hash ^ (rt_uint8_t)(s_config.remote_port >> 8)) * 16777619UL;
+        hash = (hash ^ (rt_uint8_t)(s_config.local_port & 0xFFU)) * 16777619UL;
+        hash = (hash ^ (rt_uint8_t)(s_config.local_port >> 8)) * 16777619UL;
+        out_meta->endpoint_valid = 1U;
+        out_meta->endpoint_id = hash;
+    }
+    rt_mutex_release(&s_param_lock);
+}
+
 rt_err_t param_set_apn(const char *apn, param_save_policy_t policy)
 {
     param_config_t before;

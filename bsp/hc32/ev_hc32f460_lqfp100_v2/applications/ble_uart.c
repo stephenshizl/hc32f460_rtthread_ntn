@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include "ble_uart.h"
+#include "app_telemetry.h"
 #include "ntn_link.h"
 #include "bt_identity.h"
 #include "hw_power.h"
@@ -18,8 +19,6 @@
 
 #define BLE_THREAD_STACK_SZ       5120U
 #define BLE_THREAD_PRIO           10U
-#define CTRL2_FRAME_OVERHEAD      10U
-#define CTRL2_MAX_FRAME_SIZE      (CTRL2_MAX_PAYLOAD + CTRL2_FRAME_OVERHEAD)
 #define BLE_UART_READY            0x01U
 #define BLE_UART_RAW_TEST         0x02U
 #define BLE_UART_RX_BUSY          0x04U
@@ -45,25 +44,20 @@ static char s_command[CTRL2_MAX_PAYLOAD + 1U];
 static char s_event_json[1536];
 static volatile rt_bool_t s_ntn_request_active;
 static volatile rt_uint16_t s_ntn_request_id;
+static rt_uint32_t s_ntn_req_boot_id;
+static rt_uint16_t s_ntn_req_conn_seq;
+static rt_uint8_t  s_ntn_req_sync_seq;
 static volatile rt_uint32_t s_rx_frames;
 static volatile rt_uint32_t s_crc_errors;
 static volatile rt_uint32_t s_protocol_errors;
 
+static rt_uint16_t s_rx_req_conn_seq;
+static rt_uint32_t s_rx_req_boot_id;
+static rt_uint8_t  s_rx_req_sync_seq;
+
 static rt_uint16_t ctrl2_crc16(const rt_uint8_t *data, rt_size_t len)
 {
-    rt_uint16_t crc = 0xFFFFU;
-    rt_size_t i;
-    for (i = 0U; i < len; i++)
-    {
-        rt_uint8_t bit;
-        crc ^= (rt_uint16_t)data[i] << 8;
-        for (bit = 0U; bit < 8U; bit++)
-        {
-            crc = (crc & 0x8000U) ? (rt_uint16_t)((crc << 1) ^ 0x1021U) :
-                                    (rt_uint16_t)(crc << 1);
-        }
-    }
-    return crc;
+    return ctrl2_crc16_ccitt(data, (size_t)len);
 }
 
 static rt_err_t ble_rx_ind(rt_device_t dev, rt_size_t size)
@@ -94,16 +88,35 @@ static rt_size_t ble_write_all_locked(const rt_uint8_t *buf, rt_size_t len)
 }
 
 /* Caller owns the existing TX mutex across all chunks of one CTRL2 frame. */
-static rt_size_t ble_data_write_locked(const rt_uint8_t *buf,rt_size_t len)
+static rt_size_t ble_data_write_id_locked(rt_uint16_t conn_id, const rt_uint8_t *buf, rt_size_t len)
 {
-    rt_uint8_t wire[NTNL_WIRE_MAX];rt_size_t sent=0;
-    while (sent<len) {
-        rt_uint16_t n=(len-sent>NTNL_MAX_PAYLOAD)?NTNL_MAX_PAYLOAD:(rt_uint16_t)(len-sent);
-        unsigned total=ntnl_encode(NTNL_DATA,0,buf+sent,n,wire);
-        if (ble_write_all_locked(wire,total)!=total) break;
-        sent+=n;
+    rt_uint8_t wire[NTNL_WIRE_MAX];
+    rt_size_t sent = 0U;
+    while (sent < len) {
+        rt_uint16_t n = (len - sent > NTNL_MAX_PAYLOAD) ? NTNL_MAX_PAYLOAD : (rt_uint16_t)(len - sent);
+        unsigned total = ntnl_encode(NTNL_DATA, conn_id, buf + sent, n, wire);
+        if (ble_write_all_locked(wire, total) != total) break;
+        sent += n;
     }
     return sent;
+}
+static rt_size_t ble_data_write_locked(const rt_uint8_t *buf, rt_size_t len)
+{
+    rt_uint32_t boot_id = 0U;
+    rt_uint16_t conn_seq = 0U;
+    rt_uint8_t sync_seq = 0U;
+    rt_bool_t sync_ok = RT_FALSE;
+    app_telemetry_get_bridge_session(&boot_id, &conn_seq, &sync_seq, &sync_ok);
+    if (sync_ok && conn_seq != 0U)
+    {
+        return ble_data_write_id_locked(conn_seq, buf, len);
+    }
+    /* R1: Allow legacy v1.0 bridge (id=0) only before any V2 BRIDGE_SYNC is latched. */
+    if (app_telemetry_can_emit_bt_tx(0U, 0U, 0U))
+    {
+        return ble_data_write_id_locked(0U, buf, len);
+    }
+    return 0U;
 }
 rt_size_t ble_management_send(rt_uint8_t kind,rt_uint16_t id,const void *data,rt_uint16_t len)
 {
@@ -125,6 +138,47 @@ rt_size_t ble_uart_send(const void *buf, rt_size_t len)
         sent = ble_data_write_locked((const rt_uint8_t *)buf, len);
         rt_mutex_release(&s_tx_lock);
     }
+    return sent;
+}
+
+static rt_size_t ble_ctrl2_send_for_session(rt_uint8_t type, rt_uint16_t request_id,
+                                            const void *payload, rt_uint16_t payload_len,
+                                            rt_uint32_t req_boot_id, rt_uint16_t req_conn_seq,
+                                            rt_uint8_t req_sync_seq)
+{
+    rt_uint16_t crc;
+    rt_size_t total;
+    rt_size_t sent;
+    if (!(s_uart_flags & BLE_UART_READY) || payload_len > CTRL2_MAX_PAYLOAD ||
+        (payload_len > 0U && payload == RT_NULL)) return 0U;
+    total = CTRL2_FRAME_OVERHEAD + payload_len;
+    if (rt_mutex_take(&s_tx_lock, RT_WAITING_FOREVER) != RT_EOK) return 0U;
+    /* Do not interleave asynchronous CTRL2 traffic with raw UART diagnostics. */
+    if (s_uart_flags & BLE_UART_RAW_TEST)
+    {
+        rt_mutex_release(&s_tx_lock);
+        return 0U;
+    }
+    /* R2: Verify session ownership while holding s_tx_lock and tag wire frame with req_conn_seq. */
+    if (!app_telemetry_can_emit_bt_tx(req_boot_id, req_conn_seq, req_sync_seq))
+    {
+        rt_mutex_release(&s_tx_lock);
+        return 0U;
+    }
+    s_tx_frame[0] = CTRL2_SYNC_1;
+    s_tx_frame[1] = CTRL2_SYNC_2;
+    s_tx_frame[2] = CTRL2_VERSION;
+    s_tx_frame[3] = type;
+    s_tx_frame[4] = (rt_uint8_t)(request_id >> 8);
+    s_tx_frame[5] = (rt_uint8_t)request_id;
+    s_tx_frame[6] = (rt_uint8_t)(payload_len >> 8);
+    s_tx_frame[7] = (rt_uint8_t)payload_len;
+    if (payload_len > 0U) rt_memcpy(&s_tx_frame[8], payload, payload_len);
+    crc = ctrl2_crc16(&s_tx_frame[2], 6U + payload_len);
+    s_tx_frame[8U + payload_len] = (rt_uint8_t)(crc >> 8);
+    s_tx_frame[9U + payload_len] = (rt_uint8_t)crc;
+    sent = ble_data_write_id_locked(req_conn_seq, s_tx_frame, total);
+    rt_mutex_release(&s_tx_lock);
     return sent;
 }
 
@@ -181,18 +235,34 @@ static rt_bool_t ctrl2_is_printable(const rt_uint8_t *payload, rt_size_t len)
     return RT_TRUE;
 }
 
-static void ctrl2_send_text(rt_uint8_t type, rt_uint16_t request_id,
-                            const char *text)
+static void ctrl2_send_text_for(rt_uint8_t type, rt_uint16_t request_id,
+                                const char *text, rt_uint32_t boot_id,
+                                rt_uint16_t conn_seq, rt_uint8_t sync_seq)
 {
-    ble_ctrl2_send(type, request_id, text, (rt_uint16_t)rt_strlen(text));
+    (void)ble_ctrl2_send_for_session(type, request_id, text, (rt_uint16_t)rt_strlen(text),
+                                     boot_id, conn_seq, sync_seq);
+}
+
+static void ctrl2_send_raw_ack(rt_uint16_t request_id, rt_uint8_t err,
+                               rt_uint16_t accepted_len, rt_uint32_t boot_id,
+                               rt_uint16_t conn_seq, rt_uint8_t sync_seq)
+{
+    rt_uint8_t ack_payload[4];
+    ctrl2_encode_raw_ack_payload((err == 0U) ? 1U : 0U, err, accepted_len, ack_payload);
+    (void)ble_ctrl2_send_for_session(CTRL2_TYPE_RAW_DATA_ACK, request_id, ack_payload,
+                                     sizeof(ack_payload), boot_id, conn_seq, sync_seq);
 }
 
 static void ctrl2_apply_baud(rt_uint16_t request_id,
-                             const mcu_cmd_action_t *action)
+                             const mcu_cmd_action_t *action,
+                             rt_uint32_t req_boot_id,
+                             rt_uint16_t req_conn_seq,
+                             rt_uint8_t req_sync_seq)
 {
     rt_tick_t deadline;
     rt_bool_t ready = RT_FALSE;
-    ctrl2_send_text(CTRL2_TYPE_LOCAL_PENDING, request_id, s_local_response);
+    ctrl2_send_text_for(CTRL2_TYPE_LOCAL_PENDING, request_id, s_local_response,
+                        req_boot_id, req_conn_seq, req_sync_seq);
     deadline = rt_tick_get() + rt_tick_from_millisecond(2000U);
     while ((rt_int32_t)(rt_tick_get() - deadline) < 0)
     {
@@ -204,7 +274,8 @@ static void ctrl2_apply_baud(rt_uint16_t request_id,
         rt_thread_mdelay(20U);
     }
     mcu_local_cmd_complete_baud(action->value, ready, s_local_response, sizeof(s_local_response));
-    ctrl2_send_text(CTRL2_TYPE_LOCAL_FINAL, request_id, s_local_response);
+    ctrl2_send_text_for(CTRL2_TYPE_LOCAL_FINAL, request_id, s_local_response,
+                        req_boot_id, req_conn_seq, req_sync_seq);
 }
 
 static void ctrl2_handle_local(rt_uint16_t request_id,
@@ -212,6 +283,9 @@ static void ctrl2_handle_local(rt_uint16_t request_id,
 {
     mcu_cmd_action_t action;
     rt_size_t line_len;
+    rt_uint32_t req_boot_id = s_rx_req_boot_id;
+    rt_uint16_t req_conn_seq = s_rx_req_conn_seq;
+    rt_uint8_t req_sync_seq = s_rx_req_sync_seq;
     line_len = ctrl2_trim_line(payload, length, s_command, sizeof(s_command));
     /* Local requests MUST be one printable ASCII command terminated by CRLF. */
     if (length < 2U || payload[length - 2U] != '\r' ||
@@ -225,20 +299,23 @@ static void ctrl2_handle_local(rt_uint16_t request_id,
                                    s_local_response, sizeof(s_local_response),
                                    &action, MCU_CMD_CHANNEL_BLE))
     {
-        ctrl2_send_text(CTRL2_TYPE_LOCAL_FINAL, request_id,
-                        "\r\n+MCUERROR:1\r\nERROR\r\n");
+        ctrl2_send_text_for(CTRL2_TYPE_LOCAL_FINAL, request_id,
+                            "\r\n+MCUERROR:1\r\nERROR\r\n",
+                            req_boot_id, req_conn_seq, req_sync_seq);
         return;
     }
     if (action.type == MCU_CMD_ACTION_APPLY_RS232_BAUD)
-        ctrl2_apply_baud(request_id, &action);
+        ctrl2_apply_baud(request_id, &action, req_boot_id, req_conn_seq, req_sync_seq);
     else if (action.type == MCU_CMD_ACTION_ENTER_PC_CONFIG ||
              action.type == MCU_CMD_ACTION_EXIT_PC_CONFIG ||
              action.type == MCU_CMD_ACTION_NTN_UPGRADE)
-        ctrl2_send_text(CTRL2_TYPE_LOCAL_FINAL, request_id,
-                        "\r\n+MCUERROR:5\r\nERROR\r\n");
+        ctrl2_send_text_for(CTRL2_TYPE_LOCAL_FINAL, request_id,
+                            "\r\n+MCUERROR:5\r\nERROR\r\n",
+                            req_boot_id, req_conn_seq, req_sync_seq);
     else
     {
-        ctrl2_send_text(CTRL2_TYPE_LOCAL_FINAL, request_id, s_local_response);
+        ctrl2_send_text_for(CTRL2_TYPE_LOCAL_FINAL, request_id, s_local_response,
+                            req_boot_id, req_conn_seq, req_sync_seq);
         mcu_local_cmd_apply_reboot(&action);
     }
 }
@@ -248,16 +325,37 @@ static void ctrl2_ntn_rx(const rt_uint8_t *data, rt_size_t len,
 {
     rt_uint8_t type = CTRL2_TYPE_NTN_ASYNC;
     rt_uint16_t request_id = 0U;
+    rt_bool_t bind_req = RT_FALSE;
+    rt_uint32_t req_boot_id = 0U;
+    rt_uint16_t req_conn_seq = 0U;
+    rt_uint8_t req_sync_seq = 0U;
     if (command_associated && s_ntn_request_active)
     {
-        type = CTRL2_TYPE_NTN_FRAGMENT;
-        request_id = s_ntn_request_id;
+        rt_base_t level = rt_hw_interrupt_disable();
+        if (s_ntn_request_active)
+        {
+            type = CTRL2_TYPE_NTN_FRAGMENT;
+            request_id = s_ntn_request_id;
+            req_boot_id = s_ntn_req_boot_id;
+            req_conn_seq = s_ntn_req_conn_seq;
+            req_sync_seq = s_ntn_req_sync_seq;
+            bind_req = RT_TRUE;
+        }
+        rt_hw_interrupt_enable(level);
     }
     while (len > 0U)
     {
         rt_uint16_t chunk = (len > CTRL2_MAX_PAYLOAD) ?
                             CTRL2_MAX_PAYLOAD : (rt_uint16_t)len;
-        ble_ctrl2_send(type, request_id, data, chunk);
+        if (bind_req)
+        {
+            (void)ble_ctrl2_send_for_session(type, request_id, data, chunk,
+                                             req_boot_id, req_conn_seq, req_sync_seq);
+        }
+        else
+        {
+            ble_ctrl2_send(type, request_id, data, chunk);
+        }
         data += chunk;
         len -= chunk;
     }
@@ -304,36 +402,47 @@ static void ctrl2_ntn_worker(void *parameter)
             bt_identity_poll(s_ntn_cmd,sizeof(s_ntn_cmd));
             s_ntn_pending=RT_FALSE;continue;
         }
-        if (ntn_debug_lock_acquire() != RT_EOK)
         {
-            ctrl2_send_text(CTRL2_TYPE_NTN_FINAL, s_ntn_request_id,
-                            "{\"ok\":false,\"error\":6}");
+            rt_uint16_t req_id = s_ntn_request_id;
+            rt_uint32_t req_boot = s_ntn_req_boot_id;
+            rt_uint16_t req_conn = s_ntn_req_conn_seq;
+            rt_uint8_t req_sync = s_ntn_req_sync_seq;
+            if (ntn_debug_lock_acquire() != RT_EOK)
+            {
+                ctrl2_send_text_for(CTRL2_TYPE_NTN_FINAL, req_id,
+                                    "{\"ok\":false,\"error\":6}",
+                                    req_boot, req_conn, req_sync);
+                s_ntn_pending = RT_FALSE;
+                continue;
+            }
+            s_ntn_request_active = RT_TRUE;
+            /* All response bytes are already streamed as NTN_FRAGMENT frames.
+             * Do not impose a second 96-byte capture limit on the final result. */
+            result = ntn_debug_exec_cmd(s_ntn_cmd, RT_NULL, 0U, 60000U);
+            s_ntn_request_active = RT_FALSE;
+            /* A completed Bluetooth debug transaction must immediately return
+             * UART3 ownership to the automatic NTN service.  Waiting for the
+             * 60-second lease deadline would stall normal uplink after every
+             * successful short AT command. */
+            ntn_debug_lock_release();
+            rt_snprintf(final, sizeof(final), "{\"ok\":%s,\"error\":%u}",
+                        result == RT_EOK ? "true" : "false",
+                        result == RT_EOK ? 0U :
+                        (result == -RT_ETIMEOUT ? 12U :
+                         (result == -RT_EBUSY ? 6U : 4U)));
+            ctrl2_send_text_for(CTRL2_TYPE_NTN_FINAL, req_id, final,
+                                req_boot, req_conn, req_sync);
             s_ntn_pending = RT_FALSE;
-            continue;
         }
-        s_ntn_request_active = RT_TRUE;
-        /* All response bytes are already streamed as NTN_FRAGMENT frames.
-         * Do not impose a second 96-byte capture limit on the final result. */
-        result = ntn_debug_exec_cmd(s_ntn_cmd, RT_NULL, 0U, 60000U);
-        s_ntn_request_active = RT_FALSE;
-        /* A completed Bluetooth debug transaction must immediately return
-         * UART3 ownership to the automatic NTN service.  Waiting for the
-         * 60-second lease deadline would stall normal uplink after every
-         * successful short AT command. */
-        ntn_debug_lock_release();
-        rt_snprintf(final, sizeof(final), "{\"ok\":%s,\"error\":%u}",
-                    result == RT_EOK ? "true" : "false",
-                    result == RT_EOK ? 0U :
-                    (result == -RT_ETIMEOUT ? 12U :
-                     (result == -RT_EBUSY ? 6U : 4U)));
-        ctrl2_send_text(CTRL2_TYPE_NTN_FINAL, s_ntn_request_id, final);
-        s_ntn_pending = RT_FALSE;
     }
 }
 
 static void ctrl2_handle_ntn(rt_uint16_t request_id,
                              const rt_uint8_t *payload, rt_uint16_t length)
 {
+    rt_uint32_t req_boot_id = s_rx_req_boot_id;
+    rt_uint16_t req_conn_seq = s_rx_req_conn_seq;
+    rt_uint8_t req_sync_seq = s_rx_req_sync_seq;
     rt_size_t command_len = ctrl2_trim_line(payload, length, s_command,
                                              sizeof(s_command));
     if (request_id == 0U || command_len < 2U ||
@@ -343,20 +452,42 @@ static void ctrl2_handle_ntn(rt_uint16_t request_id,
         !ctrl2_is_printable(payload, command_len) ||
         s_command[0] != 'A' || s_command[1] != 'T')
     {
-        ctrl2_send_text(CTRL2_TYPE_NTN_FINAL, request_id,
-                        "{\"ok\":false,\"error\":1}");
+        ctrl2_send_text_for(CTRL2_TYPE_NTN_FINAL, request_id,
+                            "{\"ok\":false,\"error\":1}",
+                            req_boot_id, req_conn_seq, req_sync_seq);
         return;
     }
     if (s_ntn_pending)
     {
-        ctrl2_send_text(CTRL2_TYPE_NTN_FINAL, request_id,
-                        "{\"ok\":false,\"error\":6}");
+        ctrl2_send_text_for(CTRL2_TYPE_NTN_FINAL, request_id,
+                            "{\"ok\":false,\"error\":6}",
+                            req_boot_id, req_conn_seq, req_sync_seq);
         return;
     }
     rt_memcpy(s_ntn_cmd, s_command, command_len + 1U);
     s_ntn_request_id = request_id;
+    s_ntn_req_boot_id = req_boot_id;
+    s_ntn_req_conn_seq = req_conn_seq;
+    s_ntn_req_sync_seq = req_sync_seq;
     s_ntn_pending = RT_TRUE;
     rt_sem_release(&s_ntn_sem);
+}
+
+static void ctrl2_handle_raw_data(rt_uint16_t request_id,
+                                  const rt_uint8_t *payload, rt_uint16_t length)
+{
+    rt_uint16_t accepted = 0U;
+    rt_uint8_t err;
+    if (request_id == 0U)
+    {
+        ctrl2_send_raw_ack(request_id, BT_DATA_ERR_FORMAT, 0U,
+                           s_rx_req_boot_id, s_rx_req_conn_seq, s_rx_req_sync_seq);
+        return;
+    }
+    err = app_telemetry_enqueue_bt_raw(s_rx_req_boot_id, s_rx_req_conn_seq,
+                                       s_rx_req_sync_seq, payload, length, &accepted);
+    ctrl2_send_raw_ack(request_id, err, accepted,
+                       s_rx_req_boot_id, s_rx_req_conn_seq, s_rx_req_sync_seq);
 }
 
 static void ctrl2_handle_frame(const rt_uint8_t *frame, rt_uint16_t payload_len)
@@ -368,6 +499,8 @@ static void ctrl2_handle_frame(const rt_uint8_t *frame, rt_uint16_t payload_len)
         ctrl2_handle_local(request_id, payload, payload_len);
     else if (type == CTRL2_TYPE_NTN_REQUEST)
         ctrl2_handle_ntn(request_id, payload, payload_len);
+    else if (type == CTRL2_TYPE_RAW_DATA_REQ)
+        ctrl2_handle_raw_data(request_id, payload, payload_len);
     else
     {
         s_protocol_errors++;
@@ -375,10 +508,12 @@ static void ctrl2_handle_frame(const rt_uint8_t *frame, rt_uint16_t payload_len)
          * Ignore a local echo instead of replying ERROR to ERROR forever. */
         if (type == CTRL2_TYPE_LOCAL_FINAL || type == CTRL2_TYPE_NTN_FRAGMENT ||
             type == CTRL2_TYPE_NTN_ASYNC || type == CTRL2_TYPE_EVENT ||
-            type == CTRL2_TYPE_NTN_FINAL || type == CTRL2_TYPE_LOCAL_PENDING)
+            type == CTRL2_TYPE_NTN_FINAL || type == CTRL2_TYPE_LOCAL_PENDING ||
+            type == CTRL2_TYPE_RAW_DATA_ACK)
             return;
-        ctrl2_send_text(CTRL2_TYPE_LOCAL_FINAL, request_id,
-                        "\r\n+MCUERROR:18\r\nERROR\r\n");
+        ctrl2_send_text_for(CTRL2_TYPE_LOCAL_FINAL, request_id,
+                            "\r\n+MCUERROR:18\r\nERROR\r\n",
+                            s_rx_req_boot_id, s_rx_req_conn_seq, s_rx_req_sync_seq);
     }
 }
 
@@ -495,11 +630,65 @@ static void ble_rx_process_chunk(const rt_uint8_t *chunk, rt_size_t count)
     rt_hw_interrupt_enable(level);
 }
 
-static void ble_wire_received(unsigned char kind,unsigned short id,
-                              const unsigned char *payload,unsigned short len)
+static void ble_send_bridge_ack(rt_uint8_t ack_flags, rt_uint32_t ack_boot_id,
+                                rt_uint16_t ack_conn_seq, rt_uint8_t ack_sync_seq)
 {
-    if (kind==NTNL_DATA) ble_rx_process_chunk(payload,len);
-    else if (kind==NTNL_REPLY) bt_identity_link_reply(id,payload,len);
+    rt_uint8_t payload[NTNL_BRIDGE_SYNC_LEN];
+    ntnl_encode_bridge_sync_payload(ack_flags, ack_boot_id, ack_conn_seq, ack_sync_seq, payload);
+    (void)ble_management_send(NTNL_BRIDGE_ACK, ack_conn_seq, payload, sizeof(payload));
+}
+
+static void ble_wire_received(unsigned char kind, unsigned short id,
+                              const unsigned char *payload, unsigned short len)
+{
+    if (kind == NTNL_BRIDGE_SYNC)
+    {
+        unsigned char in_flags = 0U, in_sync_seq = 0U;
+        unsigned long in_boot_id = 0UL;
+        unsigned short in_conn_seq = 0U;
+        rt_uint8_t ack_flags = 0U, ack_sync_seq = 0U, clear_stream = 0U;
+        rt_uint32_t ack_boot_id = 0U;
+        rt_uint16_t ack_conn_seq = 0U;
+        if (!ntnl_decode_bridge_sync_payload(payload, len, &in_flags, &in_boot_id,
+                                             &in_conn_seq, &in_sync_seq))
+        {
+            return;
+        }
+        app_telemetry_on_bridge_sync(in_flags, (rt_uint32_t)in_boot_id, in_conn_seq, in_sync_seq,
+                                     &ack_flags, &ack_boot_id, &ack_conn_seq, &ack_sync_seq,
+                                     &clear_stream);
+        if (clear_stream)
+        {
+            s_rx_length = 0U;
+        }
+        ble_send_bridge_ack(ack_flags, ack_boot_id, ack_conn_seq, ack_sync_seq);
+    }
+    else if (kind == NTNL_DATA)
+    {
+        rt_uint8_t accept = 0U, req_resync = 0U, clear_stream = 0U;
+        rt_bool_t sync_ok = RT_FALSE;
+        app_telemetry_on_bridge_data_id(id, &accept, &req_resync, &clear_stream);
+        if (clear_stream)
+        {
+            s_rx_length = 0U;
+        }
+        if (req_resync)
+        {
+            ble_send_bridge_ack((rt_uint8_t)(NTNL_ACK_FLAG_REQUEST_SYNC | NTNL_ACK_FLAG_PROTO_V2),
+                                0U, 0U, 0U);
+        }
+        if (!accept)
+        {
+            return;
+        }
+        app_telemetry_get_bridge_session(&s_rx_req_boot_id, &s_rx_req_conn_seq,
+                                         &s_rx_req_sync_seq, &sync_ok);
+        ble_rx_process_chunk(payload, len);
+    }
+    else if (kind == NTNL_REPLY)
+    {
+        bt_identity_link_reply(id, payload, len);
+    }
 }
 static void ble_wire_input(const rt_uint8_t *chunk,rt_size_t count)
 {

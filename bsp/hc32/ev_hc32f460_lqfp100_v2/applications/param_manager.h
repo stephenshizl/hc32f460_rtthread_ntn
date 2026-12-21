@@ -118,8 +118,18 @@ const char *param_get_ntn_server(rt_uint16_t *out_port);
 rt_err_t param_set_ntn_server(const char *host, rt_uint16_t port, rt_bool_t save_now);
 rt_err_t param_set_host(const char *host, param_save_policy_t policy);
 rt_err_t param_set_ports(rt_uint16_t remote_port, rt_uint16_t local_port, param_save_policy_t policy);
+typedef struct
+{
+    rt_uint8_t  work_mode;
+    rt_uint8_t  endpoint_valid;
+    rt_uint16_t raw_block_len;
+    rt_uint32_t endpoint_id;
+    rt_uint32_t revision;
+} param_raw_route_meta_t;
+
 rt_bool_t param_endpoint_is_configured(void);
 rt_uint32_t param_get_endpoint_identity(void);
+void param_get_raw_route_meta(param_raw_route_meta_t *out_meta);
 rt_err_t param_set_apn(const char *apn, param_save_policy_t policy);
 rt_err_t param_set_dns(rt_uint8_t mode, const char *primary,
                        const char *secondary, param_save_policy_t policy);

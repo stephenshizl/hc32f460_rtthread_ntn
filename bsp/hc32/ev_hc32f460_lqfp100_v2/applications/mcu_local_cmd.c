@@ -187,7 +187,8 @@ static rt_bool_t handle_capability(const char *cmd, char *out, rt_size_t out_siz
                 "\r\n+MCUCAP:{\"udp\":true,\"domain\":true,\"rx_query\":true,"
                 "\"rx_push\":true,\"rx_push_verified\":false,"
                 "\"downlink_to_rs232\":false,\"factory_v2\":true,\"baud_probe\":1,\"link_chk\":1,"
-                "\"rx_error_counters\":true,"
+                "\"rx_error_counters\":true,\"bt_data_src\":true,\"bt_raw_req\":9,\"bt_raw_ack\":10,"
+                "\"bt_queue_limit\":31,"
 #ifdef NTN_OTA_APP
                 "\"upgrade\":true,\"ota_storage_ready\":%s,\"ota_layout\":%u,\"boot_abi\":%u,\"recovery_baud\":19200,"
                 "\"ota_max\":%u,\"raw_max\":256}\r\nOK\r\n",
@@ -412,6 +413,7 @@ static rt_bool_t handle_mode(const char *cmd, char *out, rt_size_t out_size)
         cmd_error(out, out_size, 3);
         return RT_TRUE;
     }
+    app_telemetry_on_work_mode_updated((rt_uint8_t)mode);
     ntn_bridge_set((rt_uint8_t)mode == PARAM_MODE_AT_PASSTHROUGH);
     if ((rt_uint8_t)mode == PARAM_MODE_RAW_UPLINK)
     {
@@ -1396,6 +1398,10 @@ static rt_bool_t handle_destructive(const char *cmd, char *out, rt_size_t out_si
     }
     else
     {
+        if (requested_action == MCU_CONFIRM_NVCLR)
+        {
+            app_telemetry_on_work_mode_updated(param_get_work_mode());
+        }
         rt_snprintf(out, out_size,
                     "\r\n+MCUAPPLY:{\"state\":\"APPLIED\",\"action\":\"%s\"}\r\nOK\r\n",
                     requested_action == MCU_CONFIRM_NVCLR ? "NVCLR" : "QUEUECLR");
@@ -2628,6 +2634,119 @@ void mcu_local_cmd_baud_probe_poll(void)
     }
 }
 
+static rt_bool_t handle_bt_data_src(const char *cmd, char *out, rt_size_t out_size,
+                                    mcu_cmd_channel_t channel)
+{
+    const char *value;
+    bt_cmd_channel_t arb_ch = (channel == MCU_CMD_CHANNEL_BLE) ? BT_CMD_CH_BLE : BT_CMD_CH_RS232;
+
+    if (cmd_is_query(cmd, "AT+MCUDATASRC"))
+    {
+        bt_data_src_t eff = BT_DATA_SRC_RS232;
+        rt_uint32_t ep = 0U, boot_id = 0U;
+        bt_switch_state_t sw = BT_SWITCH_IDLE;
+        rt_bool_t sync_ok = RT_FALSE, bt_tx_ready = RT_FALSE;
+        rt_uint16_t conn_seq = 0U;
+        rt_uint8_t sync_seq = 0U;
+        bt_data_arb_stats_t st;
+        rt_memset(&st, 0, sizeof(st));
+        if (channel == MCU_CMD_CHANNEL_BLE)
+        {
+            app_telemetry_get_bridge_session(&boot_id, &conn_seq, &sync_seq, &sync_ok);
+        }
+        app_telemetry_get_src_status(&eff, &ep, &sw, &sync_ok, &bt_tx_ready,
+                                     boot_id, conn_seq, sync_seq, &st);
+        rt_snprintf(out, out_size,
+                    "\r\n+MCUDATASRC:{\"effective\":\"%s\",\"src_epoch\":%u,"
+                    "\"busy\":%s,\"bridge_sync\":%s,\"bt_tx_ready\":%s,"
+                    "\"rs232_ignored\":%u,\"bt_enqueued\":%u,"
+                    "\"bt_rej_src\":%u,\"bt_rej_busy\":%u,"
+                    "\"bt_rej_full\":%u,\"queue_limit\":31}\r\nOK\r\n",
+                    (eff == BT_DATA_SRC_SPP) ? "SPP" : "RS232",
+                    (unsigned int)ep,
+                    (sw != BT_SWITCH_IDLE) ? "true" : "false",
+                    sync_ok ? "true" : "false",
+                    (channel == MCU_CMD_CHANNEL_BLE && bt_tx_ready) ? "true" : "false",
+                    (unsigned int)st.rs232_ignored_bytes,
+                    (unsigned int)st.bt_enqueued_packets,
+                    (unsigned int)st.bt_rejected_src,
+                    (unsigned int)st.bt_rejected_busy,
+                    (unsigned int)st.bt_rejected_full);
+        return RT_TRUE;
+    }
+
+    value = cmd_set_value(cmd, "AT+MCUDATASRC");
+    if (value != RT_NULL)
+    {
+        bt_data_src_t target;
+        bt_data_src_t eff = BT_DATA_SRC_RS232;
+        rt_uint32_t ep = 0U;
+        bt_switch_result_t r;
+        if (rt_strcmp(value, "RS232,RAM") == 0)
+        {
+            target = BT_DATA_SRC_RS232;
+        }
+        else if (rt_strcmp(value, "SPP,RAM") == 0)
+        {
+            param_config_t cfg;
+            rt_uint16_t q_blocks = 0U, q_build = 0U;
+            param_get_snapshot(&cfg);
+            raw_uplink_get_queue_depth(&q_blocks, &q_build);
+            if (!cfg.pc_cfg_enabled && (q_blocks > 0U || q_build > 0U))
+            {
+                cmd_error(out, out_size, 5);
+                return RT_TRUE;
+            }
+            target = BT_DATA_SRC_SPP;
+        }
+        else
+        {
+            cmd_error(out, out_size, 1);
+            return RT_TRUE;
+        }
+        if (param_get_work_mode() != PARAM_MODE_RAW_UPLINK)
+        {
+            cmd_error(out, out_size, 5);
+            return RT_TRUE;
+        }
+        if (channel == MCU_CMD_CHANNEL_BLE)
+        {
+            rt_uint32_t boot_id = 0U;
+            rt_uint16_t conn_seq = 0U;
+            rt_uint8_t sync_seq = 0U;
+            rt_bool_t sync_ok = RT_FALSE;
+            app_telemetry_get_bridge_session(&boot_id, &conn_seq, &sync_seq, &sync_ok);
+            if (!sync_ok || conn_seq == 0U)
+            {
+                cmd_error(out, out_size, BT_DATA_ERR_LEGACY_BRIDGE);
+                return RT_TRUE;
+            }
+        }
+        r = app_telemetry_request_src_switch(arb_ch, target, 500U, &eff, &ep);
+        if (r == BT_SWITCH_RES_APPLIED)
+        {
+            rt_snprintf(out, out_size,
+                        "\r\n+MCUDATASRC:{\"state\":\"APPLIED\",\"effective\":\"%s\","
+                        "\"src_epoch\":%u,\"persisted\":false}\r\nOK\r\n",
+                        (eff == BT_DATA_SRC_SPP) ? "SPP" : "RS232", (unsigned int)ep);
+        }
+        else if (r == BT_SWITCH_RES_PENDING_EXIT_MAINT)
+        {
+            rt_snprintf(out, out_size,
+                        "\r\n+MCUDATASRC:{\"state\":\"PENDING_EXIT_MAINT\",\"target\":\"%s\","
+                        "\"src_epoch\":%u}\r\nOK\r\n",
+                        (target == BT_DATA_SRC_SPP) ? "SPP" : "RS232", (unsigned int)ep);
+        }
+        else
+        {
+            cmd_error(out, out_size, (r == BT_SWITCH_RES_INVALID) ? 5 : 6);
+        }
+        return RT_TRUE;
+    }
+
+    return RT_FALSE;
+}
+
 static rt_bool_t cmd_is_diag_allowed(const char *cmd)
 {
     if (cmd_is_query(cmd, "AT+MCUBAUDPROBE") ||
@@ -2643,6 +2762,7 @@ static rt_bool_t cmd_is_diag_allowed(const char *cmd)
             cmd_is_query(cmd, "AT+MCURS232") ||
             cmd_is_query(cmd, "AT+MCUBAUD") ||
             cmd_is_query(cmd, "AT+MCUMODE") ||
+            cmd_is_query(cmd, "AT+MCUDATASRC") ||
             cmd_is_query(cmd, "AT+SETWORKMODE") ||
             cmd_is_query(cmd, "AT+MCUCFG") ||
             cmd_is_query(cmd, "AT+MCUSTAT") ||
@@ -2713,6 +2833,7 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
         handle_identity(cmd, response, response_size) ||
         handle_capability(cmd, response, response_size) ||
         handle_mode(cmd, response, response_size) ||
+        handle_bt_data_src(cmd, response, response_size, channel) ||
         handle_transfer_mode(cmd, response, response_size) ||
         handle_host(cmd, response, response_size) ||
         handle_port(cmd, response, response_size) ||

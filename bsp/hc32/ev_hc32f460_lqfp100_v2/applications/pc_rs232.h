@@ -29,6 +29,18 @@ extern "C" {
  * @param size  Length of the received frame in bytes
  */
 typedef void (*pc_rs232_rx_handler_t)(const rt_uint8_t *frame, rt_size_t size);
+typedef void (*pc_rs232_handoff_handler_t)(void);
+
+typedef struct
+{
+    rt_uint32_t hw_pos;
+    rt_uint32_t last_published_pos;
+    rt_uint32_t sw_fifo_len;
+    rt_uint32_t rx_activity_seq;
+    rt_uint8_t  sr_rxne;
+    rt_uint8_t  rx_stage_busy;
+    rt_uint8_t  valid;
+} pc_rs232_rx_drain_t;
 
 /**
  * @brief Initialize PC RS232 serial interface (19200 8N1, idle timeout framing)
@@ -41,6 +53,9 @@ int pc_rs232_init(void);
  * @param handler Callback function pointer
  */
 void pc_rs232_set_rx_handler(pc_rs232_rx_handler_t handler);
+void pc_rs232_set_handoff_handler(pc_rs232_handoff_handler_t handler);
+void pc_rs232_request_handoff_wakeup(void);
+rt_bool_t pc_rs232_get_rx_drain_state(pc_rs232_rx_drain_t *out);
 
 /**
  * @brief Send raw buffer to PC over RS232

@@ -196,6 +196,81 @@ rt_err_t raw_uplink_enqueue_generated(const rt_uint8_t *data, rt_size_t len)
     return RT_EOK;
 }
 
+void raw_uplink_get_queue_depth(rt_uint16_t *out_blocks, rt_uint16_t *out_build_len)
+{
+    if (out_blocks) *out_blocks = 0U;
+    if (out_build_len) *out_build_len = 0U;
+    if (!s_initialized)
+    {
+        return;
+    }
+    rt_mutex_take(&s_lock, RT_WAITING_FOREVER);
+    if (out_blocks) *out_blocks = s_count;
+    if (out_build_len) *out_build_len = s_build_len;
+    rt_mutex_release(&s_lock);
+}
+
+rt_uint8_t raw_uplink_enqueue_bt_packet(const rt_uint8_t *data, rt_size_t len,
+                                        raw_bt_admit_fn admit_fn, void *admit_ctx,
+                                        rt_uint16_t *out_accepted_len)
+{
+    param_raw_route_meta_t meta;
+    raw_block_t *block;
+    rt_uint8_t err;
+
+    if (out_accepted_len)
+    {
+        *out_accepted_len = 0U;
+    }
+    if (data == RT_NULL || len == 0U)
+    {
+        return 1U; /* BT_DATA_ERR_FORMAT */
+    }
+    if (len > RAW_BLOCK_MAX_LEN)
+    {
+        return 21U; /* BT_DATA_ERR_TOO_LONG */
+    }
+    if (!s_initialized)
+    {
+        return 6U; /* BT_DATA_ERR_BUSY */
+    }
+    param_get_raw_route_meta(&meta);
+    if (meta.work_mode != PARAM_MODE_RAW_UPLINK)
+    {
+        return 5U; /* BT_DATA_ERR_WRONG_MODE */
+    }
+
+    /* Lock order: L2 (raw_uplink s_lock) -> L3 (s_arb_lock inside admit_fn). */
+    rt_mutex_take(&s_lock, RT_WAITING_FOREVER);
+    err = (admit_fn != RT_NULL)
+              ? admit_fn(admit_ctx, len, meta.endpoint_valid, s_count, s_build_len)
+              : 2U;
+    if (err != 0U)
+    {
+        s_stats.generated_rejected_blocks++;
+        rt_mutex_release(&s_lock);
+        return err;
+    }
+    block = &s_blocks[s_tail];
+    block->len = (rt_uint16_t)len;
+    block->sequence = s_next_sequence++;
+    block->endpoint_id = meta.endpoint_id;
+    block->config_revision = meta.revision;
+    block->queued_tick = rt_tick_get();
+    rt_memcpy(block->data, data, len);
+    s_tail = (rt_uint16_t)((s_tail + 1U) % RAW_RAM_BLOCK_COUNT);
+    s_count++;
+    s_queued_bytes += (rt_uint32_t)len;
+    s_stats.generated_bytes += (rt_uint32_t)len;
+    rt_mutex_release(&s_lock);
+    rt_sem_release(&s_sem);
+    if (out_accepted_len)
+    {
+        *out_accepted_len = (rt_uint16_t)len;
+    }
+    return 0U;
+}
+
 static rt_bool_t raw_copy_ram_head(raw_block_t *out_block)
 {
     rt_bool_t available = RT_FALSE;

@@ -36,11 +36,14 @@ static rt_thread_t            _rx_thread        = RT_NULL;
 
 static rt_uint8_t             _rx_frame_buf[RS232_RX_FRAME_MAX_SZ];
 static pc_rs232_rx_handler_t  _rx_handler       = RT_NULL;
+static pc_rs232_handoff_handler_t _handoff_handler = RT_NULL;
 static rt_bool_t              _loopback_enabled = RT_FALSE;
 static rt_bool_t              _inited           = RT_FALSE;
 
 static rt_uint32_t            _current_baud     = RS232_DEFAULT_BAUDRATE;
 static volatile rt_uint32_t   _rx_flush_gen     = 0;
+static volatile rt_uint32_t   _rx_activity_seq  = 0;
+static volatile rt_uint8_t    _rx_stage_busy    = 0;
 static volatile rt_uint32_t   _stat_rx_frames   = 0;
 static volatile rt_uint32_t   _stat_rx_bytes    = 0;
 static volatile rt_uint32_t   _stat_tx_frames   = 0;
@@ -99,6 +102,7 @@ static rt_err_t rs232_rx_ind(rt_device_t dev, rt_size_t size)
     RT_UNUSED(dev);
     RT_UNUSED(size);
 
+    _rx_activity_seq++;
     /* Release semaphore to wake up RX frame assembling thread */
     rt_sem_release(&_sem_rx);
     return RT_EOK;
@@ -118,9 +122,15 @@ static void rs232_rx_thread_entry(void *parameter)
         if (rt_sem_take(&_sem_rx, rt_tick_from_millisecond(5000)) != RT_EOK)
         {
             rs232_heartbeat();
+            if (_handoff_handler != RT_NULL)
+            {
+                _rx_stage_busy = 0U;
+                _handoff_handler();
+            }
             continue;
         }
         rs232_heartbeat();
+        _rx_stage_busy = 1U;
 
         /* Single atomic generation snapshot drives comparison, reset, and read baseline. */
         rt_uint32_t flush_gen = _rx_flush_gen;
@@ -151,6 +161,7 @@ static void rs232_rx_thread_entry(void *parameter)
                     continue;
                 }
                 frame_len += n;
+                _rx_activity_seq++;
                 if (frame_len == sizeof(_rx_frame_buf))
                 {
                     if (_rx_flush_gen != flush_gen)
@@ -218,6 +229,12 @@ static void rs232_rx_thread_entry(void *parameter)
         {
             rs232_dispatch_chunk(frame_len);
             rs232_heartbeat();
+        }
+        /* Sole switch-commit handoff boundary on rs232_rx (including 0-byte software wakeups). */
+        _rx_stage_busy = 0U;
+        if (_handoff_handler != RT_NULL)
+        {
+            _handoff_handler();
         }
     }
 }
@@ -367,6 +384,46 @@ INIT_ENV_EXPORT(pc_rs232_init);
 void pc_rs232_set_rx_handler(pc_rs232_rx_handler_t handler)
 {
     _rx_handler = handler;
+}
+
+void pc_rs232_set_handoff_handler(pc_rs232_handoff_handler_t handler)
+{
+    _handoff_handler = handler;
+}
+
+void pc_rs232_request_handoff_wakeup(void)
+{
+    if (_inited)
+    {
+        /* Wake rs232_rx without touching _rx_activity_seq or discarding RX data. */
+        rt_sem_release(&_sem_rx);
+    }
+}
+
+rt_bool_t pc_rs232_get_rx_drain_state(pc_rs232_rx_drain_t *out)
+{
+    hc32_uart_rx_live_t live;
+    if (out == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    rt_memset(out, 0, sizeof(*out));
+    if (!_inited || _serial_dev == RT_NULL)
+    {
+        return RT_FALSE;
+    }
+    if (!hc32_uart_get_rx_live_state(RS232_UART_NAME, &live) || !live.valid)
+    {
+        return RT_FALSE;
+    }
+    out->hw_pos = live.hw_pos;
+    out->last_published_pos = live.last_published_pos;
+    out->sw_fifo_len = live.sw_fifo_len;
+    out->sr_rxne = live.sr_rxne;
+    out->rx_stage_busy = _rx_stage_busy;
+    out->rx_activity_seq = _rx_activity_seq;
+    out->valid = 1U;
+    return RT_TRUE;
 }
 
 /**

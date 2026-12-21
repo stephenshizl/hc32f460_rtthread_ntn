@@ -142,7 +142,17 @@ typedef struct
 int rt_hw_usart_init(void);
 rt_bool_t hc32_uart_get_rx_err_counts(const char *name, rt_uint32_t *fe,
                                       rt_uint32_t *pe, rt_uint32_t *ore);
+typedef struct
+{
+    rt_uint32_t hw_pos;
+    rt_uint32_t last_published_pos;
+    rt_uint32_t sw_fifo_len;
+    rt_uint8_t  sr_rxne;
+    rt_bool_t   valid;
+} hc32_uart_rx_live_t;
+
 rt_bool_t hc32_uart_get_rx_diag(const char *name, hc32_uart_rx_diag_t *out);
+rt_bool_t hc32_uart_get_rx_live_state(const char *name, hc32_uart_rx_live_t *out);
 void hc32_uart_latch_rx_err(const char *name);
 void hc32_uart_register_ovf_cb(const char *name, void (*cb)(void));
 int32_t hc32_dma_ch_cmd_serialized(CM_DMA_TypeDef *DMAx, uint8_t ch, en_functional_state_t state);

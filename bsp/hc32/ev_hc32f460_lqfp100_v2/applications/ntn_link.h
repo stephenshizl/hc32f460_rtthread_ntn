@@ -13,8 +13,15 @@
 #define NTNL_REPLY 144U
 #define NTNL_BRIDGE_ACK 147U
 #define NTNL_BRIDGE_SYNC_LEN 8U
-#define NTNL_ACK_FLAG_REQUEST_SYNC 0x01U
-#define NTNL_ACK_FLAG_SYNC_OK 0x02U
+/* Bridge -> MCU NTNL_BRIDGE_SYNC flags (payload byte 0). */
+#define NTNL_SYNC_FLAG_CONN_OPEN    0x01U
+#define NTNL_SYNC_FLAG_RESET_STREAM 0x02U
+#define NTNL_SYNC_FLAG_PROTO_V2     0x04U
+/* MCU -> Bridge NTNL_BRIDGE_ACK flags (payload byte 0). */
+#define NTNL_ACK_FLAG_REQUEST_SYNC  0x01U
+#define NTNL_ACK_FLAG_SYNC_OK       0x02U
+#define NTNL_ACK_FLAG_CONN_OPEN     0x04U
+#define NTNL_ACK_FLAG_PROTO_V2      0x08U
 #define NTNL_MAX_PAYLOAD 128U
 #define NTNL_RAW_MAX (NTNL_MAX_PAYLOAD + 8U)
 #define NTNL_WIRE_MAX (NTNL_RAW_MAX * 2U + 2U)
@@ -80,9 +87,14 @@ static __inline void ntnl_feed(ntnl_decoder *d, const unsigned char *p, unsigned
         d->raw[d->used++]=ch;
     }
 }
+/* 8-byte BRIDGE_SYNC / BRIDGE_ACK payload:
+ *   [0]    flags    (NTNL_SYNC_FLAG_* / NTNL_ACK_FLAG_*)
+ *   [1..4] boot_id  (big-endian u32, non-zero for active bridge session)
+ *   [5..6] conn_seq (big-endian u16, 0 when disconnected)
+ *   [7]    sync_seq (u8 monotonic transaction id, 1..255; distinguishes resync from retransmit) */
 static __inline unsigned ntnl_encode_bridge_sync_payload(
         unsigned char flags, unsigned long boot_id,
-        unsigned short conn_seq, unsigned char ch_tag,
+        unsigned short conn_seq, unsigned char sync_seq,
         unsigned char out[NTNL_BRIDGE_SYNC_LEN]) {
     out[0] = flags;
     out[1] = (unsigned char)((boot_id >> 24) & 0xFFU);
@@ -91,13 +103,13 @@ static __inline unsigned ntnl_encode_bridge_sync_payload(
     out[4] = (unsigned char)(boot_id & 0xFFU);
     out[5] = (unsigned char)((conn_seq >> 8) & 0xFFU);
     out[6] = (unsigned char)(conn_seq & 0xFFU);
-    out[7] = ch_tag;
+    out[7] = sync_seq;
     return NTNL_BRIDGE_SYNC_LEN;
 }
 static __inline int ntnl_decode_bridge_sync_payload(
         const unsigned char *in, unsigned short len,
         unsigned char *flags, unsigned long *boot_id,
-        unsigned short *conn_seq, unsigned char *ch_tag) {
+        unsigned short *conn_seq, unsigned char *sync_seq) {
     if (!in || len != NTNL_BRIDGE_SYNC_LEN) return 0;
     if (flags) *flags = in[0];
     if (boot_id) {
@@ -110,7 +122,7 @@ static __inline int ntnl_decode_bridge_sync_payload(
         *conn_seq = (unsigned short)(((unsigned short)in[5] << 8) |
                                      (unsigned short)in[6]);
     }
-    if (ch_tag) *ch_tag = in[7];
+    if (sync_seq) *sync_seq = in[7];
     return 1;
 }
 #endif

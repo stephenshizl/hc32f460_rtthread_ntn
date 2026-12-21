@@ -97,6 +97,7 @@ def app_project():
             if item.findtext("FileName") == "hc32_ll_icg.c":
                 files.remove(item)
         if group.findtext("GroupName") == "Applications":
+            add_file(group, "applications/bt_data_arbiter.c")
             add_file(group, "boot/ota_identity.c")
             add_file(group, "boot/ota_app.c")
             add_file(group, "boot/ota_flash.c")
