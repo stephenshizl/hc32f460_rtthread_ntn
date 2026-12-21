@@ -16,6 +16,7 @@
 #include "mcu_local_cmd.h"
 #include "pc_maint_core.h"
 #include "app_flash.h"
+#include <rthw.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -46,13 +47,23 @@ static rt_bool_t maint_enabled(void)
     return cfg->work_mode == PARAM_MODE_RAW_UPLINK && cfg->pc_cfg_enabled;
 }
 
-static void fill_drain_snap_locked(bt_data_rx_drain_snap_t *snap, rt_uint8_t assume_rx_idle)
+static void fill_sw_drain_snap_locked(bt_data_rx_drain_snap_t *snap)
 {
-    pc_rs232_rx_drain_t drv;
     rt_uint16_t q_blocks = 0U;
     rt_uint16_t q_build = 0U;
 
     rt_memset(snap, 0, sizeof(*snap));
+    snap->maint_active = (rt_uint8_t)pc_maint_active(&s_pc_maint);
+    snap->maint_has_escape = (rt_uint8_t)pc_maint_has_escape_candidate(&s_pc_maint);
+    snap->maint_skip_next_lf = (rt_uint8_t)pc_maint_exit_lf_pending(&s_pc_maint);
+    raw_uplink_get_queue_depth(&q_blocks, &q_build);
+    snap->raw_build_len = q_build;
+}
+
+static void sample_hw_drain_snap(bt_data_rx_drain_snap_t *snap, rt_uint8_t assume_rx_idle)
+{
+    pc_rs232_rx_drain_t drv;
+
     if (pc_rs232_get_rx_drain_state(&drv) && drv.valid)
     {
         snap->hw_pos = drv.hw_pos;
@@ -69,11 +80,6 @@ static void fill_drain_snap_locked(bt_data_rx_drain_snap_t *snap, rt_uint8_t ass
         snap->last_published_pos = 0U;
         snap->rx_stage_busy = 1U;
     }
-    snap->maint_active = (rt_uint8_t)pc_maint_active(&s_pc_maint);
-    snap->maint_has_escape = (rt_uint8_t)pc_maint_has_escape_candidate(&s_pc_maint);
-    snap->maint_skip_next_lf = (rt_uint8_t)pc_maint_exit_lf_pending(&s_pc_maint);
-    raw_uplink_get_queue_depth(&q_blocks, &q_build);
-    snap->raw_build_len = q_build;
 }
 
 /* Executed EXCLUSIVELY on rs232_rx thread (including 0-byte software wakeups). */
@@ -81,6 +87,7 @@ static void router_rx_handoff(void)
 {
     bt_data_rx_drain_snap_t snap;
     rt_bool_t need_check;
+    rt_base_t level;
 
     if (!s_router_initialized)
     {
@@ -93,14 +100,19 @@ static void router_rx_handoff(void)
     {
         return;
     }
-    /* Lock order: L1 (s_maint_lock) -> L2 (raw_uplink s_lock) -> L3 (s_arb_lock). */
+    /* Lock order: L1 (s_maint_lock) -> L2 (raw_uplink s_lock) -> L3 (s_arb_lock).
+     * Complete all potentially blocking reads BEFORE the final hardware DMA/FIFO/RXNE sample. */
     if (rt_mutex_take(&s_maint_lock, rt_tick_from_millisecond(20U)) != RT_EOK)
     {
         return;
     }
-    fill_drain_snap_locked(&snap, 1U);
+    fill_sw_drain_snap_locked(&snap);
     rt_mutex_take(&s_arb_lock, RT_WAITING_FOREVER);
+    /* Atomic handoff boundary: sample live DMA/FIFO/RXNE and commit/cancel in one short section. */
+    level = rt_hw_interrupt_disable();
+    sample_hw_drain_snap(&snap, 1U);
     (void)bt_data_arb_on_rx_handoff(&s_arb, &snap, maint_now_ms(), &s_arb_stats);
+    rt_hw_interrupt_enable(level);
     rt_mutex_release(&s_arb_lock);
     rt_mutex_release(&s_maint_lock);
 }
@@ -312,7 +324,8 @@ bt_switch_result_t app_telemetry_request_src_switch(bt_cmd_channel_t ch, bt_data
         {
             return BT_SWITCH_RES_BUSY;
         }
-        fill_drain_snap_locked(&snap, 0U);
+        fill_sw_drain_snap_locked(&snap);
+        sample_hw_drain_snap(&snap, 0U);
         rt_mutex_release(&s_maint_lock);
     }
 

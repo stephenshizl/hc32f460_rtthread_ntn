@@ -141,78 +141,62 @@ rt_size_t ble_uart_send(const void *buf, rt_size_t len)
     return sent;
 }
 
+static rt_size_t ble_ctrl2_send_impl(rt_uint8_t type, rt_uint16_t request_id,
+                                     const void *payload, rt_uint16_t payload_len,
+                                     rt_bool_t bind_session,
+                                     rt_uint32_t req_boot_id, rt_uint16_t req_conn_seq,
+                                     rt_uint8_t req_sync_seq)
+{
+    rt_uint16_t crc;
+    rt_size_t total;
+    rt_size_t sent;
+    if (!(s_uart_flags & BLE_UART_READY) || payload_len > CTRL2_MAX_PAYLOAD ||
+        (payload_len > 0U && payload == RT_NULL)) return 0U;
+    total = CTRL2_FRAME_OVERHEAD + payload_len;
+    if (rt_mutex_take(&s_tx_lock, RT_WAITING_FOREVER) != RT_EOK) return 0U;
+    /* Do not interleave asynchronous CTRL2 traffic with raw UART diagnostics. */
+    if (s_uart_flags & BLE_UART_RAW_TEST)
+    {
+        rt_mutex_release(&s_tx_lock);
+        return 0U;
+    }
+    if (bind_session && !app_telemetry_can_emit_bt_tx(req_boot_id, req_conn_seq, req_sync_seq))
+    {
+        rt_mutex_release(&s_tx_lock);
+        return 0U;
+    }
+    s_tx_frame[0] = CTRL2_SYNC_1;
+    s_tx_frame[1] = CTRL2_SYNC_2;
+    s_tx_frame[2] = CTRL2_VERSION;
+    s_tx_frame[3] = type;
+    s_tx_frame[4] = (rt_uint8_t)(request_id >> 8);
+    s_tx_frame[5] = (rt_uint8_t)request_id;
+    s_tx_frame[6] = (rt_uint8_t)(payload_len >> 8);
+    s_tx_frame[7] = (rt_uint8_t)payload_len;
+    if (payload_len > 0U) rt_memcpy(&s_tx_frame[8], payload, payload_len);
+    crc = ctrl2_crc16(&s_tx_frame[2], 6U + payload_len);
+    s_tx_frame[8U + payload_len] = (rt_uint8_t)(crc >> 8);
+    s_tx_frame[9U + payload_len] = (rt_uint8_t)crc;
+    sent = bind_session ? ble_data_write_id_locked(req_conn_seq, s_tx_frame, total)
+                        : ble_data_write_locked(s_tx_frame, total);
+    rt_mutex_release(&s_tx_lock);
+    return sent;
+}
+
 static rt_size_t ble_ctrl2_send_for_session(rt_uint8_t type, rt_uint16_t request_id,
                                             const void *payload, rt_uint16_t payload_len,
                                             rt_uint32_t req_boot_id, rt_uint16_t req_conn_seq,
                                             rt_uint8_t req_sync_seq)
 {
-    rt_uint16_t crc;
-    rt_size_t total;
-    rt_size_t sent;
-    if (!(s_uart_flags & BLE_UART_READY) || payload_len > CTRL2_MAX_PAYLOAD ||
-        (payload_len > 0U && payload == RT_NULL)) return 0U;
-    total = CTRL2_FRAME_OVERHEAD + payload_len;
-    if (rt_mutex_take(&s_tx_lock, RT_WAITING_FOREVER) != RT_EOK) return 0U;
-    /* Do not interleave asynchronous CTRL2 traffic with raw UART diagnostics. */
-    if (s_uart_flags & BLE_UART_RAW_TEST)
-    {
-        rt_mutex_release(&s_tx_lock);
-        return 0U;
-    }
-    /* R2: Verify session ownership while holding s_tx_lock and tag wire frame with req_conn_seq. */
-    if (!app_telemetry_can_emit_bt_tx(req_boot_id, req_conn_seq, req_sync_seq))
-    {
-        rt_mutex_release(&s_tx_lock);
-        return 0U;
-    }
-    s_tx_frame[0] = CTRL2_SYNC_1;
-    s_tx_frame[1] = CTRL2_SYNC_2;
-    s_tx_frame[2] = CTRL2_VERSION;
-    s_tx_frame[3] = type;
-    s_tx_frame[4] = (rt_uint8_t)(request_id >> 8);
-    s_tx_frame[5] = (rt_uint8_t)request_id;
-    s_tx_frame[6] = (rt_uint8_t)(payload_len >> 8);
-    s_tx_frame[7] = (rt_uint8_t)payload_len;
-    if (payload_len > 0U) rt_memcpy(&s_tx_frame[8], payload, payload_len);
-    crc = ctrl2_crc16(&s_tx_frame[2], 6U + payload_len);
-    s_tx_frame[8U + payload_len] = (rt_uint8_t)(crc >> 8);
-    s_tx_frame[9U + payload_len] = (rt_uint8_t)crc;
-    sent = ble_data_write_id_locked(req_conn_seq, s_tx_frame, total);
-    rt_mutex_release(&s_tx_lock);
-    return sent;
+    return ble_ctrl2_send_impl(type, request_id, payload, payload_len, RT_TRUE,
+                               req_boot_id, req_conn_seq, req_sync_seq);
 }
 
 rt_size_t ble_ctrl2_send(rt_uint8_t type, rt_uint16_t request_id,
                          const void *payload, rt_uint16_t payload_len)
 {
-    rt_uint16_t crc;
-    rt_size_t total;
-    rt_size_t sent;
-    if (!(s_uart_flags & BLE_UART_READY) || payload_len > CTRL2_MAX_PAYLOAD ||
-        (payload_len > 0U && payload == RT_NULL)) return 0U;
-    total = CTRL2_FRAME_OVERHEAD + payload_len;
-    if (rt_mutex_take(&s_tx_lock, RT_WAITING_FOREVER) != RT_EOK) return 0U;
-    /* Do not interleave asynchronous CTRL2 traffic with raw UART diagnostics. */
-    if (s_uart_flags & BLE_UART_RAW_TEST)
-    {
-        rt_mutex_release(&s_tx_lock);
-        return 0U;
-    }
-    s_tx_frame[0] = CTRL2_SYNC_1;
-    s_tx_frame[1] = CTRL2_SYNC_2;
-    s_tx_frame[2] = CTRL2_VERSION;
-    s_tx_frame[3] = type;
-    s_tx_frame[4] = (rt_uint8_t)(request_id >> 8);
-    s_tx_frame[5] = (rt_uint8_t)request_id;
-    s_tx_frame[6] = (rt_uint8_t)(payload_len >> 8);
-    s_tx_frame[7] = (rt_uint8_t)payload_len;
-    if (payload_len > 0U) rt_memcpy(&s_tx_frame[8], payload, payload_len);
-    crc = ctrl2_crc16(&s_tx_frame[2], 6U + payload_len);
-    s_tx_frame[8U + payload_len] = (rt_uint8_t)(crc >> 8);
-    s_tx_frame[9U + payload_len] = (rt_uint8_t)crc;
-    sent = ble_data_write_locked(s_tx_frame, total);
-    rt_mutex_release(&s_tx_lock);
-    return sent;
+    return ble_ctrl2_send_impl(type, request_id, payload, payload_len, RT_FALSE,
+                               0U, 0U, 0U);
 }
 
 static rt_size_t ctrl2_trim_line(const rt_uint8_t *payload, rt_uint16_t length,
