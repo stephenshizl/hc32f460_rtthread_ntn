@@ -8,6 +8,8 @@
 #include "hw_power.h"
 #include "mcu_local_cmd.h"
 #include "ntn_ms150.h"
+#include "ntn_upgrade.h"
+#include "ntn_upgrade_wire.h"
 #include "param_manager.h"
 #include "pc_rs232.h"
 #include "task_wdt.h"
@@ -478,6 +480,30 @@ static void ctrl2_handle_raw_data(rt_uint16_t request_id,
 }
 
 static rt_uint8_t s_ota_resp[320];
+static rt_uint8_t s_ntn_ota_resp[NUPG_OVERHEAD + 16U];
+
+static void ctrl2_handle_ntn_ota(rt_uint16_t request_id,
+                                 const rt_uint8_t *payload, rt_uint16_t length)
+{
+    rt_size_t resp_len;
+    rt_uint32_t eff_boot = s_rx_req_sync_ok ? s_rx_req_boot_id : 0U;
+    rt_uint16_t eff_conn = s_rx_req_sync_ok ? s_rx_req_conn_seq : 0U;
+    rt_uint8_t  eff_sync = s_rx_req_sync_ok ? s_rx_req_sync_seq : 0U;
+
+    if (request_id == 0U || length == 0U || length > NUPG_MAX_FRAME)
+    {
+        return;
+    }
+    resp_len = ntn_upgrade_bt_handle(eff_boot, eff_conn, eff_sync,
+                                     payload, length,
+                                     s_ntn_ota_resp, sizeof(s_ntn_ota_resp));
+    if (resp_len > 0U)
+    {
+        (void)ble_ctrl2_send_for_session(CTRL2_TYPE_NTN_OTA_RESP, request_id,
+                                         s_ntn_ota_resp, (rt_uint16_t)resp_len,
+                                         s_rx_req_boot_id, s_rx_req_conn_seq, s_rx_req_sync_seq);
+    }
+}
 
 static void ctrl2_handle_ota(rt_uint16_t request_id,
                              const rt_uint8_t *payload, rt_uint16_t length)
@@ -522,6 +548,8 @@ static void ctrl2_handle_frame(const rt_uint8_t *frame, rt_uint16_t payload_len)
         ctrl2_handle_raw_data(request_id, payload, payload_len);
     else if (type == CTRL2_TYPE_OTA_REQ)
         ctrl2_handle_ota(request_id, payload, payload_len);
+    else if (type == CTRL2_TYPE_NTN_OTA_REQ)
+        ctrl2_handle_ntn_ota(request_id, payload, payload_len);
     else
     {
         s_protocol_errors++;
@@ -530,7 +558,8 @@ static void ctrl2_handle_frame(const rt_uint8_t *frame, rt_uint16_t payload_len)
         if (type == CTRL2_TYPE_LOCAL_FINAL || type == CTRL2_TYPE_NTN_FRAGMENT ||
             type == CTRL2_TYPE_NTN_ASYNC || type == CTRL2_TYPE_EVENT ||
             type == CTRL2_TYPE_NTN_FINAL || type == CTRL2_TYPE_LOCAL_PENDING ||
-            type == CTRL2_TYPE_RAW_DATA_ACK || type == CTRL2_TYPE_OTA_RESP)
+            type == CTRL2_TYPE_RAW_DATA_ACK || type == CTRL2_TYPE_OTA_RESP ||
+            type == CTRL2_TYPE_NTN_OTA_RESP)
             return;
         ctrl2_send_text_for(CTRL2_TYPE_LOCAL_FINAL, request_id,
                             "\r\n+MCUERROR:18\r\nERROR\r\n",
@@ -729,6 +758,7 @@ static void ble_rx_thread_entry(void *parameter)
         (void)rt_sem_take(&s_rx_sem, rt_tick_from_millisecond(5000U));
         task_wdt_heartbeat_by_name("ble");
         bt_mcu_ota_target_tick();
+        ntn_upgrade_bt_tick();
         ble_rx_process_chunk(RT_NULL, 0U);
         ble_wire_input(RT_NULL,0U);
         while ((count = rt_device_read(s_ble_dev, 0, chunk, sizeof(chunk))) > 0U)

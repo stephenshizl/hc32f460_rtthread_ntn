@@ -198,7 +198,7 @@ static rt_bool_t handle_capability(const char *cmd, char *out, rt_size_t out_siz
                 "\"rx_push\":true,\"rx_push_verified\":false,"
                 "\"downlink_to_rs232\":false,\"factory_v2\":true,\"baud_probe\":1,\"link_chk\":1,"
                 "\"rx_error_counters\":true,\"bt_data_src\":true,\"bt_raw_req\":9,\"bt_raw_ack\":10,"
-                "\"bt_queue_limit\":31,"
+                "\"bt_queue_limit\":31,\"bt_ntn_ota\":%s,\"bt_ntn_req\":13,\"bt_ntn_resp\":14,"
 #ifdef NTN_OTA_APP
                 "\"upgrade\":true,"
 #ifdef NTN_OTA_APP_VERIFY
@@ -208,10 +208,12 @@ static rt_bool_t handle_capability(const char *cmd, char *out, rt_size_t out_siz
 #endif
                 "\"ota_storage_ready\":%s,\"ota_layout\":%u,\"boot_abi\":%u,\"recovery_baud\":19200,"
                 "\"ota_max\":%u,\"raw_max\":256}\r\nOK\r\n",
+                ntn_upgrade_available() ? "true" : "false",
                 app_flash_get_partition("download") && app_flash_get_partition("ota_scratch") ? "true" : "false",
                 NTN_OTA_LAYOUT_ID, NTN_OTA_BOOT_ABI, NTN_OTA_PACKAGE_MAX);
 #else
-                "\"upgrade\":false,\"bt_mcu_ota\":false,\"raw_max\":256}\r\nOK\r\n");
+                "\"upgrade\":false,\"bt_mcu_ota\":false,\"raw_max\":256}\r\nOK\r\n",
+                ntn_upgrade_available() ? "true" : "false");
 #endif
     return RT_TRUE;
 }
@@ -1556,7 +1558,8 @@ static rt_bool_t handle_flash_test(const char *cmd, char *out, rt_size_t out_siz
             cmd_error(out, out_size, 6);
             return RT_TRUE;
         }
-        if (ntn_upgrade_running() || ntn_upgrade_pc_active() || ntn_upgrade_recovery_pending())
+        if (ntn_upgrade_running() || ntn_upgrade_pc_active() ||
+            ntn_upgrade_bt_active() || ntn_upgrade_recovery_pending())
         {
             app_flash_op_release();
             cmd_error(out, out_size, 6);
@@ -1702,7 +1705,7 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
         }
         if (app_flash_op_is_busy() || ntn_upgrade_running() ||
             ntn_upgrade_recovery_pending() || ntn_upgrade_pc_active() ||
-            bt_mcu_ota_target_is_active() ||
+            ntn_upgrade_bt_active() || bt_mcu_ota_target_is_active() ||
             !mcu_local_cmd_baud_probe_is_idle())
         {
             cmd_error(out, out_size, 6);
@@ -1725,7 +1728,7 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
 #endif
     if (rt_strcmp(cmd, "AT+MCUREBOOT") != 0) return RT_FALSE;
     if (app_flash_op_is_busy() || ntn_upgrade_running() ||
-        bt_mcu_ota_target_is_active() ||
+        ntn_upgrade_bt_active() || bt_mcu_ota_target_is_active() ||
         !mcu_local_cmd_baud_probe_is_idle())
     {
         cmd_error(out, out_size, 6);
@@ -2843,7 +2846,8 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
     rt_memcpy(cmd, line, line_len);
     cmd[line_len] = '\0';
 
-    if ((!mcu_local_cmd_baud_probe_is_idle() || bt_mcu_ota_target_is_active()) &&
+    if ((!mcu_local_cmd_baud_probe_is_idle() || bt_mcu_ota_target_is_active() ||
+         ntn_upgrade_bt_active()) &&
         !cmd_is_diag_allowed(cmd))
     {
         cmd_error(response, response_size, 6);
@@ -2907,7 +2911,9 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
         rt_snprintf(response, response_size,
                     "\r\n+MCUNTNUPG:{\"target\":\"ST1000\",\"supported\":%s,\"wire\":4,"
                     "\"max_baud\":256000,\"deflate\":true,\"window\":2,"
+                    "\"bt_ntn_ota\":%s,\"bt_ntn_req\":13,\"bt_ntn_resp\":14,"
                     "\"storage_ready\":%s,\"cache_bytes\":%u,\"recovery\":%s}\r\nOK\r\n",
+                    ntn_upgrade_available() ? "true" : "false",
                     ntn_upgrade_available() ? "true" : "false",
                     capacity > 0U ? "true" : "false", (unsigned int)capacity,
                     ntn_upgrade_recovery_pending() ? "true" : "false");
@@ -2916,7 +2922,7 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
     if (rt_strcmp(cmd, "AT+MCUNTNUPG=ENTER") == 0)
     {
         if (app_flash_op_is_busy() || bt_mcu_ota_target_is_active() ||
-            !mcu_local_cmd_baud_probe_is_idle())
+            ntn_upgrade_bt_active() || !mcu_local_cmd_baud_probe_is_idle())
         {
             cmd_error(response, response_size, 6);
         }

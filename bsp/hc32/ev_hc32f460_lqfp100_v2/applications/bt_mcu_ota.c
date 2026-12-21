@@ -630,7 +630,8 @@ static int tgt_is_busy_external(void *user)
 {
     rt_uint16_t q_blocks = 0U, q_build = 0U;
     RT_UNUSED(user);
-    if (ntn_upgrade_running() || ntn_upgrade_pc_active() || ntn_upgrade_recovery_pending()) {
+    if (ntn_upgrade_running() || ntn_upgrade_pc_active() ||
+        ntn_upgrade_bt_active() || ntn_upgrade_recovery_pending()) {
         return 1;
     }
     if (!mcu_local_cmd_baud_probe_is_idle() || app_telemetry_pc_config_active()) {
