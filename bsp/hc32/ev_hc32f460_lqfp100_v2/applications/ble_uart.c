@@ -55,6 +55,7 @@ static volatile rt_uint32_t s_protocol_errors;
 static rt_uint16_t s_rx_req_conn_seq;
 static rt_uint32_t s_rx_req_boot_id;
 static rt_uint8_t  s_rx_req_sync_seq;
+static rt_bool_t   s_rx_req_sync_ok;
 
 static rt_uint16_t ctrl2_crc16(const rt_uint8_t *data, rt_size_t len)
 {
@@ -293,7 +294,8 @@ static void ctrl2_handle_local(rt_uint16_t request_id,
         ctrl2_apply_baud(request_id, &action, req_boot_id, req_conn_seq, req_sync_seq);
     else if (action.type == MCU_CMD_ACTION_ENTER_PC_CONFIG ||
              action.type == MCU_CMD_ACTION_EXIT_PC_CONFIG ||
-             action.type == MCU_CMD_ACTION_NTN_UPGRADE)
+             action.type == MCU_CMD_ACTION_NTN_UPGRADE ||
+             action.type == MCU_CMD_ACTION_OTA_BOOT)
         ctrl2_send_text_for(CTRL2_TYPE_LOCAL_FINAL, request_id,
                             "\r\n+MCUERROR:5\r\nERROR\r\n",
                             req_boot_id, req_conn_seq, req_sync_seq);
@@ -482,12 +484,15 @@ static void ctrl2_handle_ota(rt_uint16_t request_id,
 {
     rt_uint8_t trigger_reboot = 0U;
     rt_size_t resp_len;
+    rt_uint32_t eff_boot = s_rx_req_sync_ok ? s_rx_req_boot_id : 0U;
+    rt_uint16_t eff_conn = s_rx_req_sync_ok ? s_rx_req_conn_seq : 0U;
+    rt_uint8_t  eff_sync = s_rx_req_sync_ok ? s_rx_req_sync_seq : 0U;
 
     if (request_id == 0U)
     {
         return;
     }
-    resp_len = bt_mcu_ota_target_handle(s_rx_req_boot_id, s_rx_req_conn_seq, s_rx_req_sync_seq,
+    resp_len = bt_mcu_ota_target_handle(eff_boot, eff_conn, eff_sync,
                                         payload, length, s_ota_resp, sizeof(s_ota_resp),
                                         &trigger_reboot);
     if (resp_len > 0U)
@@ -699,6 +704,7 @@ static void ble_wire_received(unsigned char kind, unsigned short id,
         }
         app_telemetry_get_bridge_session(&s_rx_req_boot_id, &s_rx_req_conn_seq,
                                          &s_rx_req_sync_seq, &sync_ok);
+        s_rx_req_sync_ok = sync_ok;
         ble_rx_process_chunk(payload, len);
     }
     else if (kind == NTNL_REPLY)
@@ -722,6 +728,7 @@ static void ble_rx_thread_entry(void *parameter)
         rt_size_t count;
         (void)rt_sem_take(&s_rx_sem, rt_tick_from_millisecond(5000U));
         task_wdt_heartbeat_by_name("ble");
+        bt_mcu_ota_target_tick();
         ble_rx_process_chunk(RT_NULL, 0U);
         ble_wire_input(RT_NULL,0U);
         while ((count = rt_device_read(s_ble_dev, 0, chunk, sizeof(chunk))) > 0U)

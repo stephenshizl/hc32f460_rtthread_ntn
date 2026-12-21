@@ -65,6 +65,10 @@ bool ntn_ota_confirm(void)
 void ntn_ota_feed_watchdog(void);
 #else
 #include "ota_watchdog.h"
+#ifdef __RTTHREAD__
+#include <rtthread.h>
+#include "task_wdt.h"
+#endif
 #endif
 #include "bootutil/bootutil.h"
 #include "bootutil/bootutil_public.h"
@@ -83,6 +87,10 @@ void ntn_ota_log_error(const char *format, ...)
 
 void ntn_ota_mcuboot_watchdog_feed(void)
 {
+#if defined(__RTTHREAD__) && !defined(NTN_OTA_HOST_TEST)
+    task_wdt_heartbeat_by_name("ble");
+    rt_thread_yield();
+#endif
     ntn_ota_feed_watchdog();
 }
 
@@ -218,7 +226,7 @@ int ntn_ota_bt_verify_and_stage(uint32_t total_size,
         }
         off += chunk;
         if ((off & 0x3FFFU) == 0U) {
-            ntn_ota_feed_watchdog();
+            ntn_ota_mcuboot_watchdog_feed();
         }
     }
     if (tc_sha256_final(digest, &sha) != TC_CRYPTO_SUCCESS ||
@@ -228,7 +236,7 @@ int ntn_ota_bt_verify_and_stage(uint32_t total_size,
     }
 
     /* Official MCUboot 2.4.0 ECDSA P-256 image & TLV verification. */
-    ntn_ota_feed_watchdog();
+    ntn_ota_mcuboot_watchdog_feed();
     FIH_CALL(bootutil_img_validate, fih_rc, NULL, &hdr, area, work, sizeof(work), NULL, 0, NULL);
     flash_area_close(area);
     if (!FIH_EQ(fih_rc, FIH_SUCCESS)) {

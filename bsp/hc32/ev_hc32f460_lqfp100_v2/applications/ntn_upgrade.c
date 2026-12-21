@@ -5,6 +5,7 @@
 #include "ntn_upgrade_store.h"
 #include "ntn_upgrade_wire.h"
 #include "app_flash.h"
+#include "bt_mcu_ota.h"
 #include "hw_power.h"
 #include "ntn_ms150.h"
 #include "param_manager.h"
@@ -716,7 +717,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame)
 
     if (frame->type == NUPG_HELLO || frame->type == NUPG_ABORT)
         return length == 0U ? UPG_OK : UPG_REQUEST;
-    if (s_job != JOB_NONE)
+    if (s_job != JOB_NONE || bt_mcu_ota_target_is_active())
         return UPG_BUSY;
     if (frame->type == NUPG_SET_BAUD)
     {

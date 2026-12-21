@@ -70,6 +70,8 @@ typedef struct {
                              uint32_t *out_max_size);
     uint32_t (*now_ms)(void *user);
     void     (*feed_wdt)(void *user);
+    int      (*acquire_exclusive)(void *user);
+    void     (*release_exclusive)(void *user);
 } bt_mcu_ota_ops_t;
 
 typedef struct {
@@ -86,7 +88,9 @@ typedef struct {
     uint32_t  last_chunk_off;
     uint16_t  last_chunk_len;
     uint8_t   last_error;
-    uint8_t   reserved;
+    uint8_t   exclusive_held;
+    uint8_t   erasing;
+    uint8_t   reserved[3];
     uint32_t  last_activity_ms;
     uint8_t   expected_sha256[32];
     uint8_t   expected_build_id[16];
@@ -94,7 +98,12 @@ typedef struct {
 
 void bt_mcu_ota_init(bt_mcu_ota_ctx_t *ctx, const bt_mcu_ota_ops_t *ops, void *user);
 
-/* Returns 1 if an MCU Bluetooth OTA upload or reboot transition is active. */
+/* Periodic idle timeout housekeeping (reclaims uncommitted RECEIVING sessions
+ * after 60 s even if no new OTA frames arrive, preserving committed READY_TO_REBOOT).
+ * Returns 1 if an expired session was reclaimed, 0 otherwise. */
+int bt_mcu_ota_tick(bt_mcu_ota_ctx_t *ctx);
+
+/* Returns 1 if an MCU Bluetooth OTA erase, upload, verify, or reboot transition is active. */
 int bt_mcu_ota_is_active(const bt_mcu_ota_ctx_t *ctx);
 
 /* Processes one CTRL2 0x0B payload and writes CTRL2 0x0C response into resp_out.
@@ -108,6 +117,7 @@ size_t bt_mcu_ota_handle_frame(bt_mcu_ota_ctx_t *ctx,
 
 /* Production target singleton adapters (implemented in bt_mcu_ota.c under RT-Thread). */
 void bt_mcu_ota_target_init(void);
+void bt_mcu_ota_target_tick(void);
 int bt_mcu_ota_target_is_active(void);
 size_t bt_mcu_ota_target_handle(uint32_t req_boot_id, uint16_t req_conn_seq, uint8_t req_sync_seq,
                                 const uint8_t *req, size_t req_len,

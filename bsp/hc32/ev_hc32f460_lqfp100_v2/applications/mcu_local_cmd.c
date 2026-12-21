@@ -1682,7 +1682,7 @@ static rt_bool_t handle_module_power(const char *cmd, char *out, rt_size_t out_s
 }
 
 static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
-                               mcu_cmd_action_t *action)
+                               mcu_cmd_action_t *action, mcu_cmd_channel_t channel)
 {
 #ifdef NTN_OTA_APP
     if (cmd_is_query(cmd, "AT+MCUOTASTAT"))
@@ -1695,6 +1695,11 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
     }
     if (rt_strcmp(cmd, "AT+MCUOTA=BOOT") == 0)
     {
+        if (channel != MCU_CMD_CHANNEL_RS232)
+        {
+            cmd_error(out, out_size, 5);
+            return RT_TRUE;
+        }
         if (app_flash_op_is_busy() || ntn_upgrade_running() ||
             ntn_upgrade_recovery_pending() || ntn_upgrade_pc_active() ||
             bt_mcu_ota_target_is_active() ||
@@ -2838,7 +2843,8 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
     rt_memcpy(cmd, line, line_len);
     cmd[line_len] = '\0';
 
-    if (!mcu_local_cmd_baud_probe_is_idle() && !cmd_is_diag_allowed(cmd))
+    if ((!mcu_local_cmd_baud_probe_is_idle() || bt_mcu_ota_target_is_active()) &&
+        !cmd_is_diag_allowed(cmd))
     {
         cmd_error(response, response_size, 6);
         return RT_TRUE;
@@ -2846,7 +2852,7 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
 
     if (bt_identity_command_ch(cmd, response, response_size,
                                channel == MCU_CMD_CHANNEL_BLE ? 1 : 0) ||
-        handle_reboot(cmd, response, response_size, action) ||
+        handle_reboot(cmd, response, response_size, action, channel) ||
         handle_round_token(cmd, response, response_size, channel) ||
         handle_identity(cmd, response, response_size) ||
         handle_capability(cmd, response, response_size) ||
@@ -2909,7 +2915,8 @@ rt_bool_t mcu_local_cmd_execute_ex(const rt_uint8_t *line, rt_size_t line_len,
     }
     if (rt_strcmp(cmd, "AT+MCUNTNUPG=ENTER") == 0)
     {
-        if (app_flash_op_is_busy() || !mcu_local_cmd_baud_probe_is_idle())
+        if (app_flash_op_is_busy() || bt_mcu_ota_target_is_active() ||
+            !mcu_local_cmd_baud_probe_is_idle())
         {
             cmd_error(response, response_size, 6);
         }
