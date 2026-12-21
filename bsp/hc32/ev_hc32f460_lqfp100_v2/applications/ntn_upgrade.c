@@ -36,6 +36,9 @@ enum upgrade_error { UPG_OK, UPG_REQUEST, UPG_BUSY, UPG_STORAGE, UPG_IMAGE, UPG_
 #define BAUD_PROBE_MS   2500U
 #define HISTORY_SLOTS   4U
 #define BLOCK_SLICE_SZ  (NTN_INFLATE_HALF_WIN - NTN_ROM_SECTOR)
+#define NTN_BT_PROFILE_E31_DSP (NTN_DYNAMIC_PROFILE | NTN_SELECT_E31 | NTN_SELECT_DSP)
+
+enum upg_channel { UPG_CHAN_NONE = 0, UPG_CHAN_PC = 1, UPG_CHAN_BT = 2 };
 
 struct reply_slot
 {
@@ -82,6 +85,9 @@ static rt_uint8_t s_first_page[NTN_ROM_PAGE];
 
 static volatile rt_bool_t s_pc_open;
 static volatile rt_bool_t s_bt_open;
+static volatile enum upg_channel s_active_chan;
+static volatile rt_bool_t s_pc_in_op;
+static volatile rt_bool_t s_bt_in_op;
 static rt_bool_t s_receiving, s_receiving_deflate;
 static volatile rt_tick_t s_pc_activity;
 static volatile rt_tick_t s_bt_activity;
@@ -161,7 +167,7 @@ rt_bool_t ntn_upgrade_available(void)
     return s_worker_ready && ntn_stage_load();
 }
 
-static rt_bool_t upg_acquire_excl(void)
+static rt_bool_t upg_acquire_excl_locked(void)
 {
     if (s_upg_excl_held)
         return RT_TRUE;
@@ -171,7 +177,7 @@ static rt_bool_t upg_acquire_excl(void)
     return RT_TRUE;
 }
 
-static void upg_release_excl_if_idle(void)
+static void upg_release_excl_if_idle_locked(void)
 {
     if (s_upg_excl_held && !s_receiving && s_job == JOB_NONE)
     {
@@ -180,45 +186,100 @@ static void upg_release_excl_if_idle(void)
     }
 }
 
+static rt_bool_t upg_acquire_excl(void)
+{
+    rt_bool_t ok;
+    ntn_upgrade_lock();
+    ok = upg_acquire_excl_locked();
+    ntn_upgrade_unlock();
+    return ok;
+}
+
+static void upg_release_excl_if_idle(void)
+{
+    ntn_upgrade_lock();
+    upg_release_excl_if_idle_locked();
+    ntn_upgrade_unlock();
+}
+
+static rt_bool_t close_pc_session_locked(void)
+{
+    rt_bool_t need_restore = s_baud_boosted || s_baud_probe_pending;
+    s_pc_open = RT_FALSE;
+    s_baud_probe_pending = RT_FALSE;
+    s_rx_len = 0U;
+    if (s_active_chan == UPG_CHAN_PC)
+    {
+        s_receiving = RT_FALSE;
+        release_deflate_window();
+        s_session = 0U;
+        s_sequence = 0U;
+        s_active_chan = UPG_CHAN_NONE;
+        upg_release_excl_if_idle_locked();
+    }
+    return need_restore;
+}
+
+static void close_bt_session_locked(void)
+{
+    s_bt_open = RT_FALSE;
+    s_bt_boot_id = 0U;
+    s_bt_conn_seq = 0U;
+    s_bt_sync_seq = 0U;
+    s_bt_verified_gen = 0U;
+    if (s_active_chan == UPG_CHAN_BT)
+    {
+        s_receiving = RT_FALSE;
+        release_deflate_window();
+        s_session = 0U;
+        s_sequence = 0U;
+        s_active_chan = UPG_CHAN_NONE;
+        upg_release_excl_if_idle_locked();
+    }
+}
+
+static rt_bool_t expire_pc_if_idle_locked(void)
+{
+    if (s_pc_open && !s_pc_in_op && s_job == JOB_NONE &&
+        (rt_tick_get() - s_pc_activity) >= rt_tick_from_millisecond(SESSION_MS))
+    {
+        return close_pc_session_locked();
+    }
+    return RT_FALSE;
+}
+
+static void expire_bt_if_idle_locked(void)
+{
+    if (s_bt_open && !s_bt_in_op && s_job == JOB_NONE &&
+        (rt_tick_get() - s_bt_activity) >= rt_tick_from_millisecond(BT_SESSION_MS))
+    {
+        close_bt_session_locked();
+    }
+}
+
 rt_bool_t ntn_upgrade_pc_active(void)
 {
-    return s_pc_open && rt_tick_get() - s_pc_activity < rt_tick_from_millisecond(SESSION_MS);
+    return (s_pc_open && (s_pc_in_op ||
+            (rt_tick_get() - s_pc_activity) < rt_tick_from_millisecond(SESSION_MS)))
+           ? RT_TRUE : RT_FALSE;
 }
 
 void ntn_upgrade_bt_tick(void)
 {
     if (!s_bt_open)
         return;
-    if (s_job != JOB_NONE)
-    {
-        /* Keep active background HASH/INSTALL alive even if phone disconnected. */
-        return;
-    }
-    if ((rt_tick_get() - s_bt_activity) >= rt_tick_from_millisecond(BT_SESSION_MS))
-    {
-        ntn_upgrade_lock();
-        if (s_bt_open && s_job == JOB_NONE &&
-            (rt_tick_get() - s_bt_activity) >= rt_tick_from_millisecond(BT_SESSION_MS))
-        {
-            s_bt_open = RT_FALSE;
-            s_receiving = RT_FALSE;
-            release_deflate_window();
-            s_session = 0U;
-            s_sequence = 0U;
-            s_bt_boot_id = 0U;
-            s_bt_conn_seq = 0U;
-            s_bt_sync_seq = 0U;
-            s_bt_verified_gen = 0U;
-            upg_release_excl_if_idle();
-        }
-        ntn_upgrade_unlock();
-    }
+    ntn_upgrade_lock();
+    expire_bt_if_idle_locked();
+    ntn_upgrade_unlock();
 }
 
 rt_bool_t ntn_upgrade_bt_active(void)
 {
-    ntn_upgrade_bt_tick();
-    if (s_bt_open && (s_receiving || s_job != JOB_NONE || s_upg_excl_held))
+    /* Strictly read-only query; expiration runs atomically under s_upg_lock. */
+    if (s_bt_in_op)
+        return RT_TRUE;
+    if (s_bt_open && s_active_chan == UPG_CHAN_BT &&
+        (s_receiving || s_job != JOB_NONE || s_upg_excl_held))
         return RT_TRUE;
     if (!s_pc_open && s_upg_excl_held && s_job != JOB_NONE)
         return RT_TRUE;
@@ -652,23 +713,26 @@ static enum upgrade_error run_job(enum upgrade_job job)
 
 static void check_session_housekeeping(void)
 {
-    ntn_upgrade_bt_tick();
-    if (!s_pc_open)
-        return;
-    if (s_baud_probe_pending &&
-        (rt_tick_get() - s_baud_probe_tick) >= rt_tick_from_millisecond(BAUD_PROBE_MS))
+    rt_bool_t need_restore_baud = RT_FALSE;
+
+    ntn_upgrade_lock();
+    expire_bt_if_idle_locked();
+    if (s_pc_open && s_active_chan == UPG_CHAN_PC && !s_pc_in_op)
     {
-        s_rx_len = 0U;
-        restore_pc_baud();
+        if (s_baud_probe_pending &&
+            (rt_tick_get() - s_baud_probe_tick) >= rt_tick_from_millisecond(BAUD_PROBE_MS))
+        {
+            s_rx_len = 0U;
+            s_baud_probe_pending = RT_FALSE;
+            need_restore_baud = RT_TRUE;
+        }
+        if (expire_pc_if_idle_locked())
+            need_restore_baud = RT_TRUE;
     }
-    if (!ntn_upgrade_pc_active())
-    {
-        s_pc_open = RT_FALSE;
-        s_receiving = RT_FALSE;
-        release_deflate_window();
+    ntn_upgrade_unlock();
+
+    if (need_restore_baud)
         restore_pc_baud();
-        upg_release_excl_if_idle();
-    }
 }
 
 static void upgrade_worker(void *parameter)
@@ -695,7 +759,7 @@ static void upgrade_worker(void *parameter)
                 s_bt_verified_gen = 0U;
             }
             s_job = JOB_NONE;
-            upg_release_excl_if_idle();
+            upg_release_excl_if_idle_locked();
             ntn_upgrade_unlock();
         }
     }
@@ -720,13 +784,19 @@ INIT_APP_EXPORT(ntn_upgrade_init);
 
 void ntn_upgrade_pc_enter(void)
 {
-    if (ntn_upgrade_bt_active() || bt_mcu_ota_target_is_active())
+    ntn_upgrade_lock();
+    expire_bt_if_idle_locked();
+    if (s_bt_in_op ||
+        (s_bt_open && s_active_chan == UPG_CHAN_BT && (s_receiving || s_upg_excl_held)) ||
+        s_job != JOB_NONE || bt_mcu_ota_target_is_active())
+    {
+        ntn_upgrade_unlock();
         return;
-    s_bt_open = RT_FALSE;
-    s_bt_verified_gen = 0U;
+    }
+    if (s_bt_open)
+        close_bt_session_locked();
     release_deflate_window();
-    restore_pc_baud();
-    s_entry_baud = pc_rs232_get_baudrate();
+    s_active_chan = UPG_CHAN_PC;
     s_pending_baud = 0U;
     s_rx_len = 0U;
     s_history_head = 0U;
@@ -736,6 +806,10 @@ void ntn_upgrade_pc_enter(void)
     s_receiving = RT_FALSE;
     s_pc_activity = rt_tick_get();
     s_pc_open = RT_TRUE;
+    ntn_upgrade_unlock();
+
+    restore_pc_baud();
+    s_entry_baud = pc_rs232_get_baudrate();
 }
 
 static void begin_job(enum upgrade_job job)
@@ -818,8 +892,17 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
     rt_uint32_t offset, total = ntn_stage_image_size(record);
     rt_size_t length = frame->payload_size;
 
-    if (frame->type == NUPG_HELLO || frame->type == NUPG_ABORT)
+    if (frame->type == NUPG_HELLO)
         return length == 0U ? UPG_OK : UPG_REQUEST;
+    if (frame->type == NUPG_ABORT)
+    {
+        if (length != 0U)
+            return UPG_REQUEST;
+        /* Never falsely ACK ABORT while a background JOB_INSTALL / JOB_HASH is running. */
+        if (s_job != JOB_NONE)
+            return UPG_BUSY;
+        return UPG_OK;
+    }
     if (s_job != JOB_NONE || bt_mcu_ota_target_is_active())
         return UPG_BUSY;
     if (frame->type == NUPG_SET_BAUD)
@@ -867,7 +950,8 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
 
         s_bt_verified_gen = 0U;
         if (!parse_manifest_payload(frame, &stored_profile, &compressed, &manifest) ||
-            stored_profile < NTN_DYNAMIC_PROFILE || (from_bt && compressed))
+            stored_profile < NTN_DYNAMIC_PROFILE ||
+            (from_bt && (compressed || stored_profile != NTN_BT_PROFILE_E31_DSP)))
             return UPG_REQUEST;
         if (!power_ok())
             return UPG_STORAGE;
@@ -894,7 +978,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
         upg_release_excl_if_idle();
         if (!parse_manifest_payload(frame, &stored_profile, &compressed, &manifest))
             return UPG_REQUEST;
-        if (from_bt && (compressed || stored_profile < NTN_DYNAMIC_PROFILE))
+        if (from_bt && (compressed || stored_profile != NTN_BT_PROFILE_E31_DSP))
             return UPG_REQUEST;
         if (!upg_acquire_excl())
             return UPG_BUSY;
@@ -1094,11 +1178,12 @@ static void handle_frame(void)
     }
     if (error == UPG_OK && request.type == NUPG_ABORT)
     {
-        s_pc_open = RT_FALSE;
-        s_receiving = RT_FALSE;
-        release_deflate_window();
-        restore_pc_baud();
-        upg_release_excl_if_idle();
+        rt_bool_t need_restore;
+        ntn_upgrade_lock();
+        need_restore = close_pc_session_locked();
+        ntn_upgrade_unlock();
+        if (need_restore)
+            restore_pc_baud();
     }
 }
 
@@ -1138,6 +1223,7 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
     enum upgrade_error error;
     unsigned int i;
     rt_size_t out_len = 0U;
+    rt_bool_t need_restore_baud = RT_FALSE;
     rt_bool_t bridge_ok = (boot_id != 0U && conn_seq != 0U) ? RT_TRUE : RT_FALSE;
 
     if (wire == RT_NULL || reply_out == RT_NULL || reply_cap < NUPG_OVERHEAD + 16U)
@@ -1147,16 +1233,29 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
     if (nupg_decode(&request, wire, wire_len) != 0)
         return 0U;
 
-    ntn_upgrade_bt_tick();
+    wire_crc = get_u32(wire + wire_len - 4U, RT_FALSE);
 
-    /* Reject Bluetooth NUPG if wired RS232 NTN upgrade session is currently active. */
-    if (ntn_upgrade_pc_active())
+    /* Atomically reconcile expired PC/BT sessions and claim BT channel ownership under s_upg_lock. */
+    ntn_upgrade_lock();
+    need_restore_baud = expire_pc_if_idle_locked();
+    expire_bt_if_idle_locked();
+
+    /* Reject Bluetooth NUPG if wired RS232 NTN upgrade session is still live. */
+    if (s_pc_open || s_pc_in_op)
+    {
+        ntn_upgrade_unlock();
+        if (need_restore_baud)
+            restore_pc_baud();
         return encode_nupg_status_reply(request.session, request.sequence, UPG_BUSY,
                                         reply_out, reply_cap);
+    }
 
     /* Never let a Bluetooth NUPG handshake disturb an active MCU Bluetooth OTA session. */
     if (bt_mcu_ota_target_is_active())
     {
+        ntn_upgrade_unlock();
+        if (need_restore_baud)
+            restore_pc_baud();
         if (request.type == NUPG_HELLO && request.payload_size == 0U)
             return encode_nupg_status_reply(request.session, request.sequence, UPG_OK,
                                             reply_out, reply_cap);
@@ -1167,6 +1266,9 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
     /* Unsynced / legacy bridge may still read-only query HELLO status, never mutate state. */
     if (!bridge_ok)
     {
+        ntn_upgrade_unlock();
+        if (need_restore_baud)
+            restore_pc_baud();
         if (request.type == NUPG_HELLO && request.payload_size == 0U)
             return encode_nupg_status_reply(request.session, request.sequence, UPG_OK,
                                             reply_out, reply_cap);
@@ -1179,7 +1281,8 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
      * starts cleanly from scratch, while preserving any in-flight JOB_INSTALL/JOB_HASH. */
     if (request.type == NUPG_HELLO && request.sequence == 1U && request.payload_size == 0U)
     {
-        rt_bool_t owner_changed = (!s_bt_open || s_bt_boot_id != boot_id ||
+        rt_bool_t owner_changed = (!s_bt_open || s_active_chan != UPG_CHAN_BT ||
+                                   s_bt_boot_id != boot_id ||
                                    s_bt_conn_seq != conn_seq || s_bt_sync_seq != sync_seq ||
                                    s_session != request.session);
         if (owner_changed)
@@ -1188,7 +1291,7 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
             {
                 s_receiving = RT_FALSE;
                 release_deflate_window();
-                upg_release_excl_if_idle();
+                upg_release_excl_if_idle_locked();
             }
             s_bt_verified_gen = 0U;
             s_history_head = 0U;
@@ -1199,13 +1302,17 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
             s_bt_boot_id = boot_id;
             s_bt_conn_seq = conn_seq;
             s_bt_sync_seq = sync_seq;
+            s_active_chan = UPG_CHAN_BT;
             s_bt_open = RT_TRUE;
         }
     }
 
-    if (!s_bt_open || s_session != request.session ||
+    if (!s_bt_open || s_active_chan != UPG_CHAN_BT || s_session != request.session ||
         s_bt_boot_id != boot_id || s_bt_conn_seq != conn_seq || s_bt_sync_seq != sync_seq)
     {
+        ntn_upgrade_unlock();
+        if (need_restore_baud)
+            restore_pc_baud();
         if (request.type == NUPG_HELLO && request.payload_size == 0U)
             return encode_nupg_status_reply(request.session, request.sequence, UPG_OK,
                                             reply_out, reply_cap);
@@ -1214,7 +1321,6 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
     }
 
     s_bt_activity = rt_tick_get();
-    wire_crc = get_u32(wire + wire_len - 4U, RT_FALSE);
 
     /* Idempotent replay for exact retried frame sequence over Bluetooth. */
     if (request.sequence <= s_sequence)
@@ -1227,22 +1333,44 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
             {
                 if (s_history[i].reply_size <= reply_cap)
                 {
-                    memcpy(reply_out, s_history[i].reply, s_history[i].reply_size);
-                    return s_history[i].reply_size;
+                    out_len = s_history[i].reply_size;
+                    memcpy(reply_out, s_history[i].reply, out_len);
                 }
-                return 0U;
+                ntn_upgrade_unlock();
+                if (need_restore_baud)
+                    restore_pc_baud();
+                return out_len;
             }
         }
         if (request.type != NUPG_HELLO || request.payload_size != 0U)
+        {
+            ntn_upgrade_unlock();
+            if (need_restore_baud)
+                restore_pc_baud();
             return encode_nupg_status_reply(request.session, request.sequence, UPG_REQUEST,
                                             reply_out, reply_cap);
+        }
     }
     if (request.sequence != s_sequence + 1U &&
         (request.type != NUPG_HELLO || request.payload_size != 0U))
+    {
+        ntn_upgrade_unlock();
+        if (need_restore_baud)
+            restore_pc_baud();
         return encode_nupg_status_reply(request.session, request.sequence, UPG_REQUEST,
                                         reply_out, reply_cap);
+    }
+
+    /* Mark in-flight operation before releasing s_upg_lock so housekeeping / PC_ENTER cannot evict BT. */
+    s_bt_in_op = RT_TRUE;
+    ntn_upgrade_unlock();
+
+    if (need_restore_baud)
+        restore_pc_baud();
 
     error = execute(&request, RT_TRUE);
+
+    ntn_upgrade_lock();
     out_len = encode_nupg_status_reply(s_session, request.sequence, error, reply_out, reply_cap);
     if (request.sequence == s_sequence + 1U && out_len > 0U && out_len <= sizeof(slot->reply))
     {
@@ -1257,19 +1385,11 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
     }
     if (error == UPG_OK && request.type == NUPG_ABORT)
     {
-        /* Only close upload session; never cancel an already-running background INSTALL. */
-        s_bt_open = RT_FALSE;
-        s_receiving = RT_FALSE;
-        release_deflate_window();
-        s_session = 0U;
-        s_sequence = 0U;
-        s_bt_boot_id = 0U;
-        s_bt_conn_seq = 0U;
-        s_bt_sync_seq = 0U;
-        s_bt_verified_gen = 0U;
-        upg_release_excl_if_idle();
+        close_bt_session_locked();
     }
     s_bt_activity = rt_tick_get();
+    s_bt_in_op = RT_FALSE;
+    ntn_upgrade_unlock();
     return out_len;
 }
 
@@ -1285,11 +1405,19 @@ rt_bool_t ntn_upgrade_pc_input(const rt_uint8_t *data, rt_size_t len)
     static const rt_uint8_t magic[] = "NUPG";
     rt_size_t i;
 
-    if (!ntn_upgrade_pc_active())
+    ntn_upgrade_lock();
+    if (!s_pc_open || s_active_chan != UPG_CHAN_PC ||
+        (rt_tick_get() - s_pc_activity) >= rt_tick_from_millisecond(SESSION_MS))
+    {
+        ntn_upgrade_unlock();
         return RT_FALSE;
+    }
     if (s_rx_len != 0U && rt_tick_get() - s_pc_activity >= rt_tick_from_millisecond(500U))
         s_rx_len = 0U;
     s_pc_activity = rt_tick_get();
+    s_pc_in_op = RT_TRUE;
+    ntn_upgrade_unlock();
+
     for (i = 0U; i < len && s_pc_open; ++i)
     {
         if (s_rx_len < 4U && data[i] != magic[s_rx_len])
@@ -1312,5 +1440,8 @@ rt_bool_t ntn_upgrade_pc_input(const rt_uint8_t *data, rt_size_t len)
             }
         }
     }
+    ntn_upgrade_lock();
+    s_pc_in_op = RT_FALSE;
+    ntn_upgrade_unlock();
     return RT_TRUE;
 }
