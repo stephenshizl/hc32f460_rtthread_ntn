@@ -65,6 +65,7 @@ static void release_excl(bt_mcu_ota_ctx_t *ctx)
 
 static void clear_session(bt_mcu_ota_ctx_t *ctx)
 {
+    ctx->in_op = 0U;
     ctx->erasing = 0U;
     ctx->state = BT_OTA_STATE_IDLE;
     ctx->owner_boot_id = 0U;
@@ -83,6 +84,10 @@ static void clear_session(bt_mcu_ota_ctx_t *ctx)
 static int expire_if_idle(bt_mcu_ota_ctx_t *ctx)
 {
     uint32_t now;
+    /* Never expire while an erase, write, verify, or abort operation is actively executing. */
+    if (ctx->in_op != 0U || ctx->erasing != 0U) {
+        return 0;
+    }
     /* Expire only uncommitted upload/failed states; preserve committed READY_TO_REBOOT. */
     if (ctx->state != BT_OTA_STATE_RECEIVING && ctx->state != BT_OTA_STATE_FAILED) {
         return 0;
@@ -142,7 +147,8 @@ int bt_mcu_ota_is_active(const bt_mcu_ota_ctx_t *ctx)
     if (ctx == NULL) {
         return 0;
     }
-    return ctx->erasing != 0U ||
+    return ctx->in_op != 0U ||
+           ctx->erasing != 0U ||
            ctx->exclusive_held != 0U ||
            ctx->state == BT_OTA_STATE_RECEIVING ||
            ctx->state == BT_OTA_STATE_VERIFYING ||
@@ -255,6 +261,8 @@ static size_t handle_begin(bt_mcu_ota_ctx_t *ctx,
     }
     ctx->exclusive_held = 1U;
     ctx->erasing = 1U;
+    ctx->in_op = 1U;
+    touch_activity(ctx);
     if (ctx->ops->feed_wdt) {
         ctx->ops->feed_wdt(ctx->user);
     }
@@ -268,6 +276,7 @@ static size_t handle_begin(bt_mcu_ota_ctx_t *ctx,
                                ctx->state, 0U, 0U, 0U);
     }
 
+    ctx->in_op = 0U;
     ctx->erasing = 0U;
     ctx->session_id = (ctx->next_session_id == 0U) ? 1U : ctx->next_session_id;
     ctx->next_session_id = (ctx->session_id == 0xFFFFFFFFUL) ? 1U : (ctx->session_id + 1U);
@@ -334,6 +343,8 @@ static size_t handle_data(bt_mcu_ota_ctx_t *ctx,
         uint8_t check[64];
         size_t pos = 0U;
         int match = 1;
+        touch_activity(ctx);
+        ctx->in_op = 1U;
         while (pos < data_len) {
             size_t step = (data_len - pos > sizeof(check)) ? sizeof(check) : (data_len - pos);
             if (ctx->ops->read_secondary(ctx->user, offset + (uint32_t)pos, check, (uint32_t)step) != 0 ||
@@ -343,6 +354,7 @@ static size_t handle_data(bt_mcu_ota_ctx_t *ctx,
             }
             pos += step;
         }
+        ctx->in_op = 0U;
         if (match) {
             touch_activity(ctx);
             return encode_resp_hdr(out, cap, BT_OTA_OP_DATA, BT_OTA_ERR_OK,
@@ -363,9 +375,13 @@ static size_t handle_data(bt_mcu_ota_ctx_t *ctx,
         return encode_resp_hdr(out, cap, BT_OTA_OP_DATA, BT_OTA_ERR_LOW_POWER,
                                ctx->state, ctx->session_id, ctx->received, ctx->total_size);
     }
+    /* Refresh activity and guard against timeout expiration BEFORE Flash write begins. */
+    touch_activity(ctx);
+    ctx->in_op = 1U;
     if (ctx->ops->write_secondary == NULL ||
         ctx->ops->write_secondary(ctx->user, offset, data, (uint32_t)data_len, &low_power) != 0) {
         uint8_t err = low_power ? BT_OTA_ERR_LOW_POWER : BT_OTA_ERR_STORAGE;
+        ctx->in_op = 0U;
         ctx->last_error = err;
         release_excl(ctx);
         ctx->state = BT_OTA_STATE_FAILED;
@@ -373,6 +389,7 @@ static size_t handle_data(bt_mcu_ota_ctx_t *ctx,
         return encode_resp_hdr(out, cap, BT_OTA_OP_DATA, err,
                                ctx->state, ctx->session_id, ctx->received, ctx->total_size);
     }
+    ctx->in_op = 0U;
     ctx->last_chunk_off = offset;
     ctx->last_chunk_len = (uint16_t)data_len;
     ctx->received += (uint32_t)data_len;
@@ -424,6 +441,8 @@ static size_t handle_finish(bt_mcu_ota_ctx_t *ctx,
                                ctx->state, ctx->session_id, ctx->received, ctx->total_size);
     }
 
+    touch_activity(ctx);
+    ctx->in_op = 1U;
     ctx->state = BT_OTA_STATE_VERIFYING;
     if (ctx->ops->feed_wdt) {
         ctx->ops->feed_wdt(ctx->user);
@@ -433,6 +452,7 @@ static size_t handle_finish(bt_mcu_ota_ctx_t *ctx,
     if (ctx->ops->feed_wdt) {
         ctx->ops->feed_wdt(ctx->user);
     }
+    ctx->in_op = 0U;
     ctx->last_error = err;
     if (err != BT_OTA_ERR_OK) {
         release_excl(ctx);
@@ -478,7 +498,12 @@ static size_t handle_abort(bt_mcu_ota_ctx_t *ctx,
     /* If READY_TO_REBOOT (boot_set_pending already wrote trailer), erase secondary slot to undo pending mark. */
     if (ctx->state == BT_OTA_STATE_READY_TO_REBOOT && ctx->ops && ctx->ops->erase_secondary) {
         uint8_t lp = 0U;
-        if (ctx->ops->erase_secondary(ctx->user, &lp) != 0) {
+        int rc;
+        touch_activity(ctx);
+        ctx->in_op = 1U;
+        rc = ctx->ops->erase_secondary(ctx->user, &lp);
+        ctx->in_op = 0U;
+        if (rc != 0) {
             uint8_t err = lp ? BT_OTA_ERR_LOW_POWER : BT_OTA_ERR_STORAGE;
             return encode_resp_hdr(out, cap, BT_OTA_OP_ABORT, err,
                                    ctx->state, ctx->session_id, ctx->received, ctx->total_size);
@@ -834,8 +859,8 @@ void bt_mcu_ota_target_tick(void)
 
 int bt_mcu_ota_target_is_active(void)
 {
+    /* Strictly read-only query; idle timeout reclamation is owned solely by ble_rx_thread_entry. */
     if (!s_bt_ota_inited) return 0;
-    (void)bt_mcu_ota_tick(&s_bt_ota_ctx);
     return bt_mcu_ota_is_active(&s_bt_ota_ctx);
 }
 

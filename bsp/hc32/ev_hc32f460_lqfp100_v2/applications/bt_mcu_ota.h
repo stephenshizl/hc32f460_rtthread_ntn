@@ -90,7 +90,8 @@ typedef struct {
     uint8_t   last_error;
     uint8_t   exclusive_held;
     uint8_t   erasing;
-    uint8_t   reserved[3];
+    uint8_t   in_op;
+    uint8_t   reserved[2];
     uint32_t  last_activity_ms;
     uint8_t   expected_sha256[32];
     uint8_t   expected_build_id[16];
