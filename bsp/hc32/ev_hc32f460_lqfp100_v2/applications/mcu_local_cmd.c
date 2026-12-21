@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include "mcu_local_cmd.h"
+#include "bt_mcu_ota.h"
 #include "bt_identity.h"
 #include "app_telemetry.h"
 #include "app_flash.h"
@@ -158,6 +159,15 @@ static void ensure_boot_id_initialized(void)
     }
 }
 
+void mcu_local_get_uid_hex(char *out, rt_size_t out_size)
+{
+    char uid_hex[25];
+    if (out == RT_NULL || out_size == 0U) return;
+    read_mcu_uid_hex(uid_hex);
+    rt_strncpy(out, uid_hex, out_size - 1U);
+    out[out_size - 1U] = '\0';
+}
+
 static rt_bool_t handle_identity(const char *cmd, char *out, rt_size_t out_size)
 {
     param_config_t cfg;
@@ -190,12 +200,18 @@ static rt_bool_t handle_capability(const char *cmd, char *out, rt_size_t out_siz
                 "\"rx_error_counters\":true,\"bt_data_src\":true,\"bt_raw_req\":9,\"bt_raw_ack\":10,"
                 "\"bt_queue_limit\":31,"
 #ifdef NTN_OTA_APP
-                "\"upgrade\":true,\"ota_storage_ready\":%s,\"ota_layout\":%u,\"boot_abi\":%u,\"recovery_baud\":19200,"
+                "\"upgrade\":true,"
+#ifdef NTN_OTA_APP_VERIFY
+                "\"bt_mcu_ota\":true,\"bt_ota_req\":11,\"bt_ota_resp\":12,\"bt_ota_chunk\":512,"
+#else
+                "\"bt_mcu_ota\":false,"
+#endif
+                "\"ota_storage_ready\":%s,\"ota_layout\":%u,\"boot_abi\":%u,\"recovery_baud\":19200,"
                 "\"ota_max\":%u,\"raw_max\":256}\r\nOK\r\n",
                 app_flash_get_partition("download") && app_flash_get_partition("ota_scratch") ? "true" : "false",
                 NTN_OTA_LAYOUT_ID, NTN_OTA_BOOT_ABI, NTN_OTA_PACKAGE_MAX);
 #else
-                "\"upgrade\":false,\"raw_max\":256}\r\nOK\r\n");
+                "\"upgrade\":false,\"bt_mcu_ota\":false,\"raw_max\":256}\r\nOK\r\n");
 #endif
     return RT_TRUE;
 }
@@ -1681,6 +1697,7 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
     {
         if (app_flash_op_is_busy() || ntn_upgrade_running() ||
             ntn_upgrade_recovery_pending() || ntn_upgrade_pc_active() ||
+            bt_mcu_ota_target_is_active() ||
             !mcu_local_cmd_baud_probe_is_idle())
         {
             cmd_error(out, out_size, 6);
@@ -1703,6 +1720,7 @@ static rt_bool_t handle_reboot(const char *cmd, char *out, rt_size_t out_size,
 #endif
     if (rt_strcmp(cmd, "AT+MCUREBOOT") != 0) return RT_FALSE;
     if (app_flash_op_is_busy() || ntn_upgrade_running() ||
+        bt_mcu_ota_target_is_active() ||
         !mcu_local_cmd_baud_probe_is_idle())
     {
         cmd_error(out, out_size, 6);

@@ -58,5 +58,6 @@ void mcu_local_cmd_apply_baud_probe(const mcu_cmd_action_t *action,
 void mcu_local_cmd_baud_probe_poll(void);
 rt_bool_t mcu_local_cmd_baud_probe_is_idle(void);
 rt_bool_t mcu_local_cmd_baud_probe_is_active(void);
+void mcu_local_get_uid_hex(char *out, rt_size_t out_size);
 
 #endif /* __MCU_LOCAL_CMD_H__ */

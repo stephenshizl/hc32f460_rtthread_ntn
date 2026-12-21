@@ -84,13 +84,31 @@ def workspace():
     ET.ElementTree(root).write(BSP / "ntn-ota.uvmpw", encoding="utf-8", xml_declaration=True)
 
 
-def app_project():
+def write_boot_key_c(public_key):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    public = serialization.load_pem_public_key(public_key.read_bytes())
+    if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(public.curve, ec.SECP256R1):
+        raise ValueError("Expected an ECDSA P-256 public key")
+    der = public.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    data = ", ".join(f"0x{byte:02x}" for byte in der)
+    (GEN / "ota_boot_key.c").write_text(
+        '#include "bootutil/sign_key.h"\n'
+        f'static const unsigned char key[] = {{{data}}};\n'
+        'static const unsigned int key_len = sizeof(key);\n'
+        'const struct bootutil_key bootutil_keys[] = {{key, &key_len}};\n'
+        'const int bootutil_key_cnt = 1;\n', encoding="ascii")
+
+
+def app_project(enable_bt_verify=False):
     vector = layout_int("NTN_OTA_PRIMARY") + layout_int("NTN_OTA_HEADER_SIZE")
     tree, target = project("app", vector, layout_int("NTN_OTA_APP_MAX"))
     compiler = target.find("TargetOption/TargetArmAds/Cads/VariousControls")
     defines = compiler.find("Define")
     if "BSP_UART1_RX_USING_DMA" not in (defines.text or ""):
         defines.text = (defines.text or "") + ", BSP_UART1_RX_USING_DMA"
+    groups = target.find("Groups")
     for group in target.findall("Groups/Group"):
         files = group.find("Files")
         for item in files.findall("File"):
@@ -98,9 +116,37 @@ def app_project():
                 files.remove(item)
         if group.findtext("GroupName") == "Applications":
             add_file(group, "applications/bt_data_arbiter.c")
+            add_file(group, "applications/bt_mcu_ota.c")
             add_file(group, "boot/ota_identity.c")
             add_file(group, "boot/ota_app.c")
             add_file(group, "boot/ota_flash.c")
+    if enable_bt_verify:
+        require_mcuboot()
+        defines.text = (defines.text or "") + ", NTN_OTA_APP_VERIFY"
+        misc = compiler.find("MiscControls")
+        misc_text = misc.text or ""
+        if "--c99" not in misc_text:
+            misc_text = (misc_text + " --c99").strip()
+        if "ota_app_verify_compat.h" not in misc_text:
+            misc_text = (misc_text + " --preinclude boot/ota_app_verify_compat.h").strip()
+        misc.text = misc_text
+        bootutil = MCUBOOT / "boot" / "bootutil"
+        tinycrypt = MCUBOOT / "ext" / "tinycrypt" / "lib"
+        asn1 = MCUBOOT / "ext" / "mbedtls-asn1"
+        compiler.find("IncludePath").text += ";" + ";".join(
+            str(p.relative_to(BSP)) for p in (bootutil / "include", bootutil / "src",
+                                             tinycrypt / "include", asn1 / "include"))
+        vgroup = ET.SubElement(groups, "Group")
+        ET.SubElement(vgroup, "GroupName").text = "MCUbootVerify"
+        ET.SubElement(vgroup, "Files")
+        v_sources = ("bootutil_find_key", "bootutil_img_hash", "bootutil_public",
+                     "fault_injection_hardening", "image_ecdsa", "image_validate", "tlv")
+        for path in (GEN / "ota_boot_key.c",
+                     *(bootutil / "src" / f"{name}.c" for name in v_sources),
+                     *(tinycrypt / "source" / f"{name}.c" for name in
+                       ("ecc", "ecc_dsa", "ecc_platform_specific", "sha256", "utils")),
+                     asn1 / "src" / "asn1parse.c", asn1 / "src" / "platform_util.c"):
+            add_file(vgroup, path.relative_to(BSP))
     save_project(tree, "app")
 
 
@@ -136,20 +182,7 @@ def bl1_project(bl2_bin, watchdog):
 
 
 def bl2_project(public_key):
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    public = serialization.load_pem_public_key(public_key.read_bytes())
-    if not isinstance(public, ec.EllipticCurvePublicKey) or not isinstance(public.curve, ec.SECP256R1):
-        raise ValueError("Expected an ECDSA P-256 public key")
-    der = public.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    data = ", ".join(f"0x{byte:02x}" for byte in der)
-    (GEN / "ota_boot_key.c").write_text(
-        '#include "bootutil/sign_key.h"\n'
-        f'static const unsigned char key[] = {{{data}}};\n'
-        'static const unsigned int key_len = sizeof(key);\n'
-        'const struct bootutil_key bootutil_keys[] = {{key, &key_len}};\n'
-        'const int bootutil_key_cnt = 1;\n', encoding="ascii")
+    write_boot_key_c(public_key)
 
     tree, target = project("bl2", layout_int("NTN_OTA_BL2_BASE"), layout_int("NTN_OTA_BL2_SIZE"))
     target.find("uAC6").text = "1"
@@ -206,6 +239,8 @@ def main():
     parser.add_argument("--public-key", type=Path, help="P-256 public key PEM for BL2")
     parser.add_argument("--bl2-bin", type=Path, help="BL2 raw image to authenticate in BL1")
     parser.add_argument("--watchdog", action="store_true", help="Enable the ICG SWDT profile in BL1")
+    parser.add_argument("--no-app-verify", action="store_true",
+                        help="Generate App project without MCUboot Bluetooth verify (for A/B baseline)")
     args = parser.parse_args()
     if not (args.check_mcuboot or args.build_id or args.public_key or args.bl2_bin):
         parser.error("specify --check-mcuboot, --build-id, --public-key, or --bl2-bin")
@@ -216,10 +251,13 @@ def main():
     if not (args.build_id or args.public_key or args.bl2_bin):
         return
     GEN.mkdir(parents=True, exist_ok=True)
+    if args.public_key:
+        write_boot_key_c(args.public_key)
     if args.build_id:
         values = ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(args.build_id))
         (GEN / "ota_build_id.h").write_text(f"#define NTN_OTA_BUILD_ID {{{values}}}\n", encoding="ascii")
-        app_project()
+        enable_verify = (not args.no_app_verify) and (GEN / "ota_boot_key.c").is_file()
+        app_project(enable_bt_verify=enable_verify)
     if args.public_key:
         bl2_project(args.public_key)
     if args.bl2_bin:

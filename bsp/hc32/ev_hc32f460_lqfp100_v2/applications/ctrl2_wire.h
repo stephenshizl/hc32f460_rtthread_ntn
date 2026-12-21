@@ -29,6 +29,8 @@ extern "C" {
 #define CTRL2_TYPE_LOCAL_PENDING   0x08U
 #define CTRL2_TYPE_RAW_DATA_REQ    0x09U
 #define CTRL2_TYPE_RAW_DATA_ACK    0x0AU
+#define CTRL2_TYPE_OTA_REQ         0x0BU
+#define CTRL2_TYPE_OTA_RESP        0x0CU
 
 static __inline uint16_t ctrl2_crc16_ccitt(const uint8_t *data, size_t len)
 {

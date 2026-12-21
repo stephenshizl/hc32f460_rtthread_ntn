@@ -2,6 +2,7 @@
 
 #include "ble_uart.h"
 #include "app_telemetry.h"
+#include "bt_mcu_ota.h"
 #include "ntn_link.h"
 #include "bt_identity.h"
 #include "hw_power.h"
@@ -474,6 +475,35 @@ static void ctrl2_handle_raw_data(rt_uint16_t request_id,
                        s_rx_req_boot_id, s_rx_req_conn_seq, s_rx_req_sync_seq);
 }
 
+static rt_uint8_t s_ota_resp[320];
+
+static void ctrl2_handle_ota(rt_uint16_t request_id,
+                             const rt_uint8_t *payload, rt_uint16_t length)
+{
+    rt_uint8_t trigger_reboot = 0U;
+    rt_size_t resp_len;
+
+    if (request_id == 0U)
+    {
+        return;
+    }
+    resp_len = bt_mcu_ota_target_handle(s_rx_req_boot_id, s_rx_req_conn_seq, s_rx_req_sync_seq,
+                                        payload, length, s_ota_resp, sizeof(s_ota_resp),
+                                        &trigger_reboot);
+    if (resp_len > 0U)
+    {
+        (void)ble_ctrl2_send_for_session(CTRL2_TYPE_OTA_RESP, request_id,
+                                         s_ota_resp, (rt_uint16_t)resp_len,
+                                         s_rx_req_boot_id, s_rx_req_conn_seq, s_rx_req_sync_seq);
+    }
+    if (trigger_reboot)
+    {
+        task_wdt_heartbeat_by_name("ble");
+        rt_thread_mdelay(300U);
+        rt_hw_cpu_reset();
+    }
+}
+
 static void ctrl2_handle_frame(const rt_uint8_t *frame, rt_uint16_t payload_len)
 {
     rt_uint8_t type = frame[3];
@@ -485,6 +515,8 @@ static void ctrl2_handle_frame(const rt_uint8_t *frame, rt_uint16_t payload_len)
         ctrl2_handle_ntn(request_id, payload, payload_len);
     else if (type == CTRL2_TYPE_RAW_DATA_REQ)
         ctrl2_handle_raw_data(request_id, payload, payload_len);
+    else if (type == CTRL2_TYPE_OTA_REQ)
+        ctrl2_handle_ota(request_id, payload, payload_len);
     else
     {
         s_protocol_errors++;
@@ -493,7 +525,7 @@ static void ctrl2_handle_frame(const rt_uint8_t *frame, rt_uint16_t payload_len)
         if (type == CTRL2_TYPE_LOCAL_FINAL || type == CTRL2_TYPE_NTN_FRAGMENT ||
             type == CTRL2_TYPE_NTN_ASYNC || type == CTRL2_TYPE_EVENT ||
             type == CTRL2_TYPE_NTN_FINAL || type == CTRL2_TYPE_LOCAL_PENDING ||
-            type == CTRL2_TYPE_RAW_DATA_ACK)
+            type == CTRL2_TYPE_RAW_DATA_ACK || type == CTRL2_TYPE_OTA_RESP)
             return;
         ctrl2_send_text_for(CTRL2_TYPE_LOCAL_FINAL, request_id,
                             "\r\n+MCUERROR:18\r\nERROR\r\n",
@@ -718,6 +750,7 @@ int ble_uart_init(void)
     rt_mutex_init(&s_tx_lock, "mctrl2", RT_IPC_FLAG_PRIO);
     rt_device_set_rx_indicate(s_ble_dev, ble_rx_ind);
     s_uart_flags = BLE_UART_READY;
+    bt_mcu_ota_target_init();
     ntn_set_raw_rx_handler(ctrl2_ntn_rx);
     ntn_set_downlink_handler(ctrl2_downlink_event);
     task_wdt_register("ble", 10U);
