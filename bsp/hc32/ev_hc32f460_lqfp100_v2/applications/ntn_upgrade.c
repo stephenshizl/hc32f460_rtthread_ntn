@@ -95,6 +95,7 @@ static rt_uint32_t s_bt_boot_id;
 static rt_uint16_t s_bt_conn_seq;
 static rt_uint8_t s_bt_sync_seq;
 static volatile rt_uint32_t s_bt_verified_gen;
+static volatile rt_bool_t s_bt_hash_owner_valid;
 static rt_bool_t s_upg_excl_held;
 static rt_uint32_t s_session, s_sequence;
 static rt_uint32_t s_entry_baud;
@@ -227,6 +228,7 @@ static void close_bt_session_locked(void)
     s_bt_conn_seq = 0U;
     s_bt_sync_seq = 0U;
     s_bt_verified_gen = 0U;
+    s_bt_hash_owner_valid = RT_FALSE;
     if (s_active_chan == UPG_CHAN_BT)
     {
         s_receiving = RT_FALSE;
@@ -236,6 +238,16 @@ static void close_bt_session_locked(void)
         s_active_chan = UPG_CHAN_NONE;
         upg_release_excl_if_idle_locked();
     }
+}
+
+static rt_bool_t pc_session_live(void)
+{
+    if (!s_pc_open || s_active_chan != UPG_CHAN_PC)
+        return RT_FALSE;
+    if (s_pc_in_op || s_job != JOB_NONE)
+        return RT_TRUE;
+    return (rt_tick_get() - s_pc_activity) < rt_tick_from_millisecond(SESSION_MS)
+           ? RT_TRUE : RT_FALSE;
 }
 
 static rt_bool_t expire_pc_if_idle_locked(void)
@@ -259,9 +271,7 @@ static void expire_bt_if_idle_locked(void)
 
 rt_bool_t ntn_upgrade_pc_active(void)
 {
-    return (s_pc_open && (s_pc_in_op ||
-            (rt_tick_get() - s_pc_activity) < rt_tick_from_millisecond(SESSION_MS)))
-           ? RT_TRUE : RT_FALSE;
+    return pc_session_live();
 }
 
 void ntn_upgrade_bt_tick(void)
@@ -749,15 +759,21 @@ static void upgrade_worker(void *parameter)
             ntn_upgrade_lock();
             if (done_job == JOB_HASH)
             {
-                if (s_error == UPG_OK && ntn_stage_current()->state == NTN_STAGE_READY)
+                if (s_error == UPG_OK && ntn_stage_current()->state == NTN_STAGE_READY &&
+                    s_bt_hash_owner_valid && s_bt_open && s_active_chan == UPG_CHAN_BT)
                     s_bt_verified_gen = ntn_stage_current()->generation;
                 else
                     s_bt_verified_gen = 0U;
+                s_bt_hash_owner_valid = RT_FALSE;
             }
             else if (done_job == JOB_INSTALL)
             {
                 s_bt_verified_gen = 0U;
             }
+            if (s_pc_open && s_active_chan == UPG_CHAN_PC)
+                s_pc_activity = rt_tick_get();
+            if (s_bt_open && s_active_chan == UPG_CHAN_BT)
+                s_bt_activity = rt_tick_get();
             s_job = JOB_NONE;
             upg_release_excl_if_idle_locked();
             ntn_upgrade_unlock();
@@ -812,13 +828,15 @@ void ntn_upgrade_pc_enter(void)
     s_entry_baud = pc_rs232_get_baudrate();
 }
 
-static void begin_job(enum upgrade_job job)
+static void begin_job(enum upgrade_job job, rt_bool_t from_bt)
 {
     ntn_upgrade_lock();
     s_progress = 0U;
     s_total = job == JOB_INSTALL ? ntn_stage_install_size(ntn_stage_current()) :
               (job == JOB_HASH ? ntn_stage_image_size(ntn_stage_current()) : 0U);
     s_error = UPG_OK;
+    s_bt_hash_owner_valid = (job == JOB_HASH && from_bt &&
+                             s_bt_open && s_active_chan == UPG_CHAN_BT) ? RT_TRUE : RT_FALSE;
     s_job = job;
     ntn_upgrade_unlock();
     rt_sem_release(&s_work);
@@ -922,7 +940,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
     {
         if (!upg_acquire_excl())
             return UPG_BUSY;
-        begin_job(JOB_PROBE);
+        begin_job(JOB_PROBE, from_bt);
         return UPG_OK;
     }
     if (frame->type == NUPG_INSTALL && length == 0U && !s_receiving &&
@@ -937,7 +955,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
         if (!upg_acquire_excl())
             return UPG_BUSY;
         release_deflate_window();
-        begin_job(JOB_INSTALL);
+        begin_job(JOB_INSTALL, from_bt);
         return UPG_OK;
     }
     if (pending(record->state))
@@ -962,7 +980,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
         s_receiving = RT_FALSE;
         release_deflate_window();
         s_phase = PHASE_CACHE;
-        begin_job(JOB_HASH);
+        begin_job(JOB_HASH, from_bt);
         return UPG_OK;
     }
     if (frame->type == NUPG_BEGIN && length > 0U)
@@ -1055,7 +1073,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
     {
         s_receiving = RT_FALSE;
         release_deflate_window();
-        begin_job(JOB_HASH);
+        begin_job(JOB_HASH, from_bt);
         return UPG_OK;
     }
     return UPG_REQUEST;
@@ -1294,6 +1312,7 @@ rt_size_t ntn_upgrade_bt_handle(rt_uint32_t boot_id, rt_uint16_t conn_seq,
                 upg_release_excl_if_idle_locked();
             }
             s_bt_verified_gen = 0U;
+            s_bt_hash_owner_valid = RT_FALSE;
             s_history_head = 0U;
             memset(s_history, 0, sizeof(s_history));
             s_session = request.session;
@@ -1406,8 +1425,7 @@ rt_bool_t ntn_upgrade_pc_input(const rt_uint8_t *data, rt_size_t len)
     rt_size_t i;
 
     ntn_upgrade_lock();
-    if (!s_pc_open || s_active_chan != UPG_CHAN_PC ||
-        (rt_tick_get() - s_pc_activity) >= rt_tick_from_millisecond(SESSION_MS))
+    if (!pc_session_live())
     {
         ntn_upgrade_unlock();
         return RT_FALSE;
