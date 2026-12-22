@@ -36,7 +36,6 @@ enum upgrade_error { UPG_OK, UPG_REQUEST, UPG_BUSY, UPG_STORAGE, UPG_IMAGE, UPG_
 #define BAUD_PROBE_MS   2500U
 #define HISTORY_SLOTS   4U
 #define BLOCK_SLICE_SZ  (NTN_INFLATE_HALF_WIN - NTN_ROM_SECTOR)
-#define NTN_BT_PROFILE_E31_DSP (NTN_DYNAMIC_PROFILE | NTN_SELECT_E31 | NTN_SELECT_DSP)
 
 enum upg_channel { UPG_CHAN_NONE = 0, UPG_CHAN_PC = 1, UPG_CHAN_BT = 2 };
 
@@ -968,8 +967,7 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
 
         s_bt_verified_gen = 0U;
         if (!parse_manifest_payload(frame, &stored_profile, &compressed, &manifest) ||
-            stored_profile < NTN_DYNAMIC_PROFILE ||
-            (from_bt && (compressed || stored_profile != NTN_BT_PROFILE_E31_DSP)))
+            stored_profile < NTN_DYNAMIC_PROFILE)
             return UPG_REQUEST;
         if (!power_ok())
             return UPG_STORAGE;
@@ -995,8 +993,6 @@ static enum upgrade_error execute(const struct nupg_frame *frame, rt_bool_t from
         s_receiving = RT_FALSE;
         upg_release_excl_if_idle();
         if (!parse_manifest_payload(frame, &stored_profile, &compressed, &manifest))
-            return UPG_REQUEST;
-        if (from_bt && (compressed || stored_profile != NTN_BT_PROFILE_E31_DSP))
             return UPG_REQUEST;
         if (!upg_acquire_excl())
             return UPG_BUSY;
